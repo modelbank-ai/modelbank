@@ -922,8 +922,26 @@ class MultiExpertCollaborator:
             )
 
             critic_payload = copy.deepcopy(base_payload)
-            for forbidden_k in ("tools", "tool_choice", "response_format", "reasoning_effort"):
+            for forbidden_k in (
+                "tools",
+                "tool_choice",
+                "response_format",
+                "reasoning_effort",
+                "_modelbank_skill_model_override",
+                "_modelbank_skill_decision",
+            ):
                 critic_payload.pop(forbidden_k, None)
+            # Zero out any llama.cpp GGUF LoRAs so the independent Critic runs on the clean base model
+            raw_lora = critic_payload.pop("_modelbank_skill_llamacpp_lora", None) or critic_payload.get("lora")
+            if isinstance(raw_lora, list):
+                zeroed = [
+                    {"id": int(entry["id"]), "scale": 0.0}
+                    for entry in raw_lora
+                    if isinstance(entry, dict) and isinstance(entry.get("id"), int) and not isinstance(entry.get("id"), bool)
+                ]
+                if zeroed:
+                    critic_payload["_modelbank_skill_llamacpp_lora"] = zeroed
+                critic_payload.pop("lora", None)
             existing_ctk = critic_payload.get("chat_template_kwargs")
             critic_ctk = dict(existing_ctk) if isinstance(existing_ctk, dict) else {}
             critic_ctk["reasoning_effort"] = "low"

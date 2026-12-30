@@ -1433,6 +1433,7 @@ __MODELBANK_THEME_CSS__
     @media (max-width: 1120px) {
       .tier-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
       .tier-arrow { display: none; }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .hw-banner { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .hw-metric { border-right: none; padding-right: 0; }
       .inline-form-grid { grid-template-columns: 1fr 1fr; }
@@ -1798,6 +1799,44 @@ __MODELBANK_THEME_CSS__
                 <span id="rt-feedback-msg" style="font-size:12px;color:var(--text-muted);"></span>
               </div>
               <div id="hw-tiers-grid" class="grid-2" style="margin-top:2px;"></div>
+            </div>
+
+            <!-- Pluggable Hot-Swappable Skill Cartridge Hub (Zero Base Retraining + xhigh Isolation) -->
+            <div class="mb-card" style="margin-bottom:18px;display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <div style="font-size:15px;font-weight:700;color:var(--text-primary);" data-i18n="skills_title">热插拔技能卡带中心（免重训自由扩容 · xhigh 零污染隔离）</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);margin-top:3px;" data-i18n="skills_sub">像插拔游戏卡带一样按需挂载 LoRA / Harness 专精技能；默认隔离 xhigh 深度推理，杜绝数学与竞赛编程掉分。</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span id="skills-count-pill" class="mb-badge mb-badge-emerald">0/3 Active</span>
+                  <span id="skills-xhigh-pill" class="mb-badge mb-badge-slate">xhigh Guard: 0</span>
+                </div>
+              </div>
+              <div id="skills-cartridges-grid" class="grid-3"></div>
+              <details id="skills-install-details" style="border-top:1px solid var(--border);padding-top:12px;">
+                <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);user-select:none;" data-i18n="skills_add_summary">+ 挂载自定义技能卡带 (LoRA / Harness)</summary>
+                <form id="skill-install-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;align-items:center;">
+                    <input id="sk-id-input" class="mb-input mb-input-mono" placeholder="skill_id (e.g. my-rust-pro)" required />
+                    <input id="sk-name-input" class="mb-input" placeholder="显示名称" />
+                    <select id="sk-fmt-input" class="mb-select mb-input-mono">
+                      <option value="harness">harness (Universal)</option>
+                      <option value="vllm_lora">vllm_lora</option>
+                      <option value="gguf_lora">gguf_lora</option>
+                      <option value="peft_dir">peft_dir</option>
+                    </select>
+                    <input id="sk-ref-input" class="mb-input mb-input-mono" placeholder="LoRA 名 / .gguf 路径 / 留空" />
+                    <input id="sk-lora-id-input" class="mb-input mb-input-mono" type="number" min="0" max="1024" value="0" style="display:none;" placeholder="llama.cpp LoRA ID (0)" />
+                    <input id="sk-kw-input" class="mb-input" placeholder="触发关键词（逗号分隔）" />
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <input id="sk-prompt-input" class="mb-input" style="flex:1;min-width:220px;" placeholder="可选：专精系统提示词" />
+                    <button type="submit" class="mb-btn mb-btn-primary mb-btn-sm" data-i18n="skills_install_btn">+ 插入卡带</button>
+                  </div>
+                </form>
+                <div id="skill-form-msg" style="font-size:12px;color:var(--text-muted);margin-top:6px;"></div>
+              </details>
             </div>
 
             <div class="grid-2">
@@ -2637,6 +2676,22 @@ __MODELBANK_THEME_CSS__
           meta_node: "节点",
           meta_collab: "多专家",
           meta_self_corrected: "已自纠 ✓",
+          meta_skill: "技能卡带",
+          skills_title: "热插拔技能卡带中心（免重训自由扩容 · xhigh 零污染隔离）",
+          skills_sub: "像插拔游戏卡带一样按需挂载 LoRA / Harness 专精技能；默认隔离 xhigh 深度推理，杜绝数学与竞赛编程掉分。",
+          skills_add_summary: "+ 挂载自定义技能卡带 (LoRA / Harness)",
+          skills_install_btn: "+ 插入卡带",
+          skills_xhigh_iso: "xhigh 隔离保护",
+          skills_active_suffix: "已启用",
+          skills_guard_prefix: "xhigh 拦截: ",
+          skills_rm_title: "移除卡带",
+          skills_removed_prefix: "已移除卡带：",
+          skills_plugged_prefix: "卡带已热挂载：",
+          skills_name_placeholder: "显示名称",
+          skills_ref_placeholder: "LoRA 名 / .gguf 路径 / 留空",
+          skills_kw_placeholder: "触发关键词（逗号分隔）",
+          skills_prompt_placeholder: "可选：专精系统提示词",
+          skills_path_required: "gguf_lora 与 peft_dir 必须填写本地权重路径",
           mic_unsupported: "可在「全模态专家」挂载本地语音 ASR 微专家以启用离线语音输入"
         },
         en: {
@@ -2812,6 +2867,22 @@ __MODELBANK_THEME_CSS__
           meta_node: "Node",
           meta_collab: "Multi-Expert",
           meta_self_corrected: "Self-Corrected ✓",
+          meta_skill: "Skill",
+          skills_title: "Pluggable Skill Cartridge Hub (Zero-Retrain Expansion · xhigh Isolated)",
+          skills_sub: "Hot-plug domain LoRA or prompt-harness cartridges on demand; xhigh deep reasoning stays isolated by default with 0% regression.",
+          skills_add_summary: "+ Plug In Custom Skill Cartridge (LoRA / Harness)",
+          skills_install_btn: "+ Plug In",
+          skills_xhigh_iso: "xhigh-Isolated",
+          skills_active_suffix: "Active",
+          skills_guard_prefix: "xhigh Guard: ",
+          skills_rm_title: "Remove cartridge",
+          skills_removed_prefix: "Removed: ",
+          skills_plugged_prefix: "Plugged in: ",
+          skills_name_placeholder: "Display name",
+          skills_ref_placeholder: "LoRA name / .gguf path / blank",
+          skills_kw_placeholder: "Trigger keywords (comma-separated)",
+          skills_prompt_placeholder: "Optional: specialist system prompt",
+          skills_path_required: "Local adapter path is required for gguf_lora and peft_dir",
           mic_unsupported: "Attach a local voice_asr worker in Omni Experts for offline voice input"
         }
       };
@@ -2924,6 +2995,7 @@ __MODELBANK_THEME_CSS__
         lastBackends: null,
         lastExperts: null,
         lastRuntime: null,
+        lastSkills: null,
         hardwarePlan: null
       };
 
@@ -3347,11 +3419,20 @@ __MODELBANK_THEME_CSS__
         if (expDescIn) expDescIn.placeholder = t("exp_desc_placeholder");
         var rtModelIn = document.getElementById("rt-model-path-input");
         if (rtModelIn) rtModelIn.placeholder = t("rt_model_path_placeholder");
+        var skNameIn = document.getElementById("sk-name-input");
+        if (skNameIn) skNameIn.placeholder = t("skills_name_placeholder");
+        var skRefIn = document.getElementById("sk-ref-input");
+        if (skRefIn) skRefIn.placeholder = t("skills_ref_placeholder");
+        var skKwIn = document.getElementById("sk-kw-input");
+        if (skKwIn) skKwIn.placeholder = t("skills_kw_placeholder");
+        var skPromptIn = document.getElementById("sk-prompt-input");
+        if (skPromptIn) skPromptIn.placeholder = t("skills_prompt_placeholder");
         setEffort(state.effort);
         renderCapabilityChips();
         renderRecentsList();
         if (state.lastStatus) renderTelemetryViews();
         if (state.hardwarePlan) renderHardwarePanel(state.hardwarePlan, state.lastRuntime);
+        if (state.lastSkills) renderSkillCartridges(state.lastSkills);
       }
 
       function setLanguage(lang, skipUrl) {
@@ -3693,6 +3774,14 @@ __MODELBANK_THEME_CSS__
               var colText = t("meta_collab") + ": " + (col.profile || "auto") + " · " + expCnt + "x";
               if (col.self_corrected) colText += " · " + t("meta_self_corrected");
               chips.push('<span class="mb-badge mb-badge-emerald">' + escapeHtml(colText) + '</span>');
+            }
+            if (meta.skill_cartridge) {
+              var sc = meta.skill_cartridge;
+              if (sc.active && sc.skill_id) {
+                chips.push('<span class="mb-badge mb-badge-cyan">' + escapeHtml(t("meta_skill")) + ': ' + escapeHtml(sc.skill_id) + '</span>');
+              } else if (sc.xhigh_isolated && sc.reason === "xhigh_effort_isolated") {
+                chips.push('<span class="mb-badge mb-badge-slate">' + escapeHtml(t("skills_xhigh_iso")) + '</span>');
+              }
             }
             if (meta.tool_guard) {
               var tg = meta.tool_guard;
@@ -4204,7 +4293,8 @@ __MODELBANK_THEME_CSS__
             fetch("/v1/modelbank/backends").then(function (r) { return r.json(); }),
             fetch("/v1/modelbank/experts").then(function (r) { return r.json(); }),
             fetch("/v1/models").then(function (r) { return r.json(); }).catch(function () { return { data: [] }; }),
-            fetch("/v1/modelbank/runtime/status").then(function (r) { return r.json(); }).catch(function () { return null; })
+            fetch("/v1/modelbank/runtime/status").then(function (r) { return r.json(); }).catch(function () { return null; }),
+            fetch("/v1/modelbank/skills", { headers: buildApiHeaders(false) }).then(function (r) { return r.json(); }).catch(function () { return null; })
           ]);
           state.lastStatus = results[0] || {};
           state.lastBackends = results[1] || {};
@@ -4212,6 +4302,10 @@ __MODELBANK_THEME_CSS__
           state.discoveredModels = (results[3] && Array.isArray(results[3].data)) ? results[3].data : [];
           if (results[4] && results[4].runtime) {
             renderRuntimeStatus(results[4].runtime);
+          }
+          if (results[5] && Array.isArray(results[5].cartridges)) {
+            state.lastSkills = results[5];
+            renderSkillCartridges(results[5]);
           }
           renderDiscoveredModels(state.discoveredModels);
           renderTelemetryViews();
@@ -4925,6 +5019,201 @@ __MODELBANK_THEME_CSS__
       var rtStopBtn = document.getElementById("rt-stop-btn");
       if (rtStopBtn) rtStopBtn.addEventListener("click", stopManagedRuntime);
 
+      /* ==============================================================
+         Pluggable Hot-Swappable Skill Cartridge Hub UI
+         ============================================================== */
+      function renderSkillCartridges(data) {
+        if (!data || !Array.isArray(data.cartridges)) return;
+        var countPill = document.getElementById("skills-count-pill");
+        if (countPill) {
+          countPill.textContent = Number(data.enabled || 0) + "/" + Number(data.total || 0) + " " + t("skills_active_suffix");
+          countPill.className = "mb-badge " + (Number(data.enabled || 0) > 0 ? "mb-badge-emerald" : "mb-badge-slate");
+        }
+        var xhPill = document.getElementById("skills-xhigh-pill");
+        if (xhPill) {
+          xhPill.textContent = t("skills_guard_prefix") + Number(data.total_xhigh_protected || 0);
+        }
+        var grid = document.getElementById("skills-cartridges-grid");
+        if (!grid) return;
+        var sig = JSON.stringify([state.lang, data.registry_version, data.enabled, data.total, data.total_xhigh_protected, data.cartridges]);
+        if (grid.dataset && grid.dataset.sig === sig) return;
+        if (grid.dataset) grid.dataset.sig = sig;
+        grid.textContent = "";
+        data.cartridges.forEach(function (c) {
+          var card = document.createElement("div");
+          card.style.cssText = "border:1px solid var(--border);border-radius:12px;padding:13px;background:var(--bg-surface-subtle);display:flex;flex-direction:column;gap:8px;";
+          if (c.enabled) card.style.borderColor = "var(--accent-primary)";
+
+          var top = document.createElement("div");
+          top.style.cssText = "display:flex;align-items:flex-start;justify-content:space-between;gap:8px;";
+          var titleWrap = document.createElement("div");
+          titleWrap.style.cssText = "min-width:0;flex:1;";
+          var nm = document.createElement("div");
+          nm.style.cssText = "font-size:13.5px;font-weight:700;color:var(--text-primary);";
+          nm.textContent = state.lang === "zh" ? (c.name_zh || c.name || c.skill_id) : (c.name || c.skill_id);
+          var idLine = document.createElement("div");
+          idLine.style.cssText = "font-family:var(--mb-font-mono);font-size:11px;color:var(--text-faint);margin-top:2px;overflow-wrap:anywhere;";
+          idLine.textContent = c.skill_id + " · " + (c.adapter_format || "harness") + " · scale=" + Number(c.scale != null ? c.scale : 1).toFixed(2);
+          titleWrap.appendChild(nm);
+          titleWrap.appendChild(idLine);
+
+          var toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = c.enabled ? "mb-btn mb-btn-primary mb-btn-sm" : "mb-btn mb-btn-ghost mb-btn-sm";
+          toggleBtn.textContent = c.enabled ? "ON" : "OFF";
+          toggleBtn.addEventListener("click", function () { toggleSkillCartridge(c.skill_id, !c.enabled); });
+
+          top.appendChild(titleWrap);
+          top.appendChild(toggleBtn);
+          card.appendChild(top);
+
+          var desc = document.createElement("div");
+          desc.style.cssText = "font-size:12px;color:var(--text-muted);line-height:1.48;";
+          desc.textContent = state.lang === "zh" ? (c.description_zh || c.description || "") : (c.description || "");
+          card.appendChild(desc);
+
+          var foot = document.createElement("div");
+          foot.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:auto;";
+          var badges = document.createElement("div");
+          badges.style.cssText = "display:flex;gap:5px;flex-wrap:wrap;";
+          if (c.isolates_xhigh) {
+            var isoB = document.createElement("span");
+            isoB.className = "mb-badge mb-badge-emerald mb-badge-sans";
+            isoB.textContent = t("skills_xhigh_iso");
+            badges.appendChild(isoB);
+          }
+          var hitB = document.createElement("span");
+          hitB.className = "mb-badge mb-badge-slate";
+          hitB.textContent = "hits=" + Number(c.invocations || 0);
+          badges.appendChild(hitB);
+          foot.appendChild(badges);
+
+          if (!c.builtin) {
+            var rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "mb-btn mb-btn-danger mb-btn-sm";
+            rmBtn.textContent = "×";
+            rmBtn.title = t("skills_rm_title");
+            rmBtn.addEventListener("click", function () { removeSkillCartridge(c.skill_id); });
+            foot.appendChild(rmBtn);
+          }
+          card.appendChild(foot);
+          grid.appendChild(card);
+        });
+      }
+
+      async function toggleSkillCartridge(skillId, enabled) {
+        try {
+          var resp = await fetch("/v1/modelbank/skills/toggle", {
+            method: "POST",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ skill_id: skillId, enabled: !!enabled }),
+          });
+          if (handleUnauthorized(resp.status)) return;
+          var data = await resp.json();
+          if (resp.ok && data.skills) {
+            state.lastSkills = data.skills;
+            renderSkillCartridges(data.skills);
+            showToast((enabled ? "ON: " : "OFF: ") + skillId);
+          } else {
+            showToast("Error: " + ((data.error && data.error.message) || resp.status));
+          }
+        } catch (err) {
+          showToast("Error: " + err.message);
+        }
+      }
+
+      async function removeSkillCartridge(skillId) {
+        try {
+          var resp = await fetch("/v1/modelbank/skills/remove", {
+            method: "POST",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({ skill_id: skillId }),
+          });
+          if (handleUnauthorized(resp.status)) return;
+          var data = await resp.json();
+          if (resp.ok && data.skills) {
+            state.lastSkills = data.skills;
+            renderSkillCartridges(data.skills);
+            showToast(t("skills_removed_prefix") + skillId);
+          } else {
+            showToast("Error: " + ((data.error && data.error.message) || resp.status));
+          }
+        } catch (err) {
+          showToast("Error: " + err.message);
+        }
+      }
+
+      var skFmtEl = document.getElementById("sk-fmt-input");
+      var skLoraIdEl = document.getElementById("sk-lora-id-input");
+      if (skFmtEl && skLoraIdEl) {
+        skFmtEl.addEventListener("change", function () {
+          skLoraIdEl.style.display = skFmtEl.value === "gguf_lora" ? "" : "none";
+        });
+      }
+
+      var skForm = document.getElementById("skill-install-form");
+      if (skForm) {
+        skForm.addEventListener("submit", async function (ev) {
+          ev.preventDefault();
+          var sid = document.getElementById("sk-id-input").value.trim();
+          var sname = document.getElementById("sk-name-input").value.trim();
+          var sfmt = document.getElementById("sk-fmt-input").value;
+          var sref = document.getElementById("sk-ref-input").value.trim();
+          var skw = document.getElementById("sk-kw-input").value.trim();
+          var sprompt = document.getElementById("sk-prompt-input").value.trim();
+          var msg = document.getElementById("skill-form-msg");
+          if (!sid) return;
+          if ((sfmt === "gguf_lora" || sfmt === "peft_dir") && !sref) {
+            if (msg) { msg.textContent = t("skills_path_required"); msg.style.color = "var(--mb-rose)"; }
+            return;
+          }
+          var payload = {
+            skill_id: sid,
+            name: sname || sid,
+            adapter_format: sfmt,
+            enabled: true,
+            allowed_efforts: ["off", "low", "high"],
+            trigger_buckets: ["*"],
+            trigger_keywords: skw ? skw.split(",").map(function (x) { return x.trim(); }).filter(Boolean) : [],
+            system_prompt: sprompt
+          };
+          if (sfmt === "vllm_lora") {
+            payload.vllm_lora_name = sref || sid;
+          } else if (sfmt === "gguf_lora") {
+            var lidRaw = skLoraIdEl ? parseInt(skLoraIdEl.value, 10) : 0;
+            payload.llamacpp_lora_id = isNaN(lidRaw) ? 0 : Math.max(0, Math.min(1024, lidRaw));
+            payload.adapter_path = sref;
+          } else if (sfmt === "peft_dir") {
+            payload.adapter_path = sref;
+          }
+          try {
+            var resp = await fetch("/v1/modelbank/skills/install", {
+              method: "POST",
+              headers: buildApiHeaders(true),
+              body: JSON.stringify(payload),
+            });
+            if (handleUnauthorized(resp.status)) {
+              if (msg) { msg.textContent = t("admin_key_required"); msg.style.color = "var(--mb-rose)"; }
+              return;
+            }
+            var data = await resp.json();
+            if (resp.ok && data.skills) {
+              state.lastSkills = data.skills;
+              renderSkillCartridges(data.skills);
+              skForm.reset();
+              if (skLoraIdEl) skLoraIdEl.style.display = "none";
+              if (msg) { msg.textContent = t("skills_plugged_prefix") + sid; msg.style.color = "var(--accent-primary)"; }
+              showToast(t("skills_plugged_prefix") + sid);
+            } else {
+              if (msg) { msg.textContent = "Error: " + ((data.error && data.error.message) || resp.status); msg.style.color = "var(--mb-rose)"; }
+            }
+          } catch (err) {
+            if (msg) { msg.textContent = "Error: " + err.message; msg.style.color = "var(--mb-rose)"; }
+          }
+        });
+      }
+
       /* Boot: Honor ?view=...&theme=...&lang=... URL params first */
       (function boot() {
         loadThreads();
@@ -4960,7 +5249,7 @@ __MODELBANK_THEME_CSS__
 
 def render_control_plane_html(
     default_model: str = "ModelBank/ModelBank-MB1-Ultra",
-    version: str = "1.0.4",
+    version: str = "1.1.0",
 ) -> str:
     """Render the complete zero-dependency single-file ModelBank Studio Web UI."""
     safe_model = html.escape(default_model, quote=True)

@@ -43,6 +43,12 @@ from .omni_experts import (
 )
 from .ram_cache import RamDiskHotCache, probe_ramdisk_availability
 from .runtime_manager import ManagedRuntimeManager
+from .skills import (
+    SkillCartridge,
+    SkillCartridgeHub,
+    SkillRouteDecision,
+    inject_skill_system_prompt,
+)
 from .storage import DiskEvolveStore
 from .tool_guard import (
     GUI_ACTION_NAMES,
@@ -60,7 +66,7 @@ from .web_guard import (
     WebEvidenceResult,
 )
 
-__version__ = "1.0.4"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -86,6 +92,10 @@ __all__ = [
     "detect_hardware",
     "build_hardware_plan",
     "ManagedRuntimeManager",
+    "SkillCartridge",
+    "SkillRouteDecision",
+    "SkillCartridgeHub",
+    "inject_skill_system_prompt",
     "DiskEvolveStore",
     "PIISecretRedactor",
     "AntiPoisonSanitizer",

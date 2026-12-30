@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.3-0A0A0A?style=flat-square" alt="v1.0.3" />
+  <img src="https://img.shields.io/badge/release-v1.1.0-0A0A0A?style=flat-square" alt="v1.1.0" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20(Commercial%20Free)-007552?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20external%20(pure%20stdlib)-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-18181B?style=flat-square" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-43%2F43%20passing-16A34A?style=flat-square" alt="43/43 Chaos & Security Tests" />
+  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-69%2F69%20passing-16A34A?style=flat-square" alt="69/69 Chaos & Security Tests" />
 </p>
 
 <p align="center">
@@ -31,8 +31,8 @@
 </p>
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.3`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
-> - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
+> - **`ModelBank` Engine & Studio (`v1.1.0`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package with **Pluggable Hot-Swappable Skill Cartridges (`xhigh`-Isolated)** and **4G/8G/12G Universal Auto-Tuner** (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
+> - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ## Download ModelBank App (macOS · Windows · Linux · Python)
 
@@ -65,8 +65,13 @@ modelbank run             # Launch tuned local engine + ModelBank Studio in one 
 
 ```bash
 # Python universal wheel (zero third-party dependencies)
-pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.0.3-py3-none-any.whl
+pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.1.0-py3-none-any.whl
 modelbank desktop
+
+# Pluggable Skill Cartridges (zero base retraining + xhigh zero-regression isolation)
+modelbank skills list
+modelbank skills install --id my-3d-pro --format vllm_lora --vllm-lora-name mb1-gencoding-3d --keywords webgl,glsl,three.js --efforts off,low,high
+modelbank skills preview --prompt "Build a WebGL2 shader" --effort xhigh   # -> xhigh_effort_isolated!
 ```
 
 ---
@@ -93,6 +98,7 @@ Most consumer workstations and laptops have **≤ 12 GB VRAM**. Because `ModelBa
 
 **ModelBank** combines **ModelBank Engine** (a pure Python 3.9–3.12 stdlib, zero-external-dependency serving engine) and **ModelBank Studio** (a built-in Swiss Monochrome + Live Emerald bilingual Control Plane & Chat Studio) into one drop-in binary in front of any standard `/v1/chat/completions` inference backend (**Strata v3**, **vLLM**, **llama.cpp**, or custom endpoints):
 
+- **Pluggable Hot-Swappable Skill Cartridge Hub (`modelbank/skills.py`)**: Plug domain-specialist LoRA (`vllm_lora`, `gguf_lora`, `peft_dir`) or prompt-harness cartridges in and out live via Studio UI, CLI (`modelbank skills`), or REST API (`/v1/modelbank/skills/*`) — **zero base-model retraining**, with **Effort-Tier Isolation** guaranteeing specialist short-CoT cartridges never touch `effort="xhigh"` Olympiad math & competitive programming weights (`scale=0.0` / base routing + base-model Critic).
 - **3B-Active Multi-Expert Collaboration + Realtime Knowledge & Aesthetic Self-Correction (`MultiExpertCollaborator`)**: Transforms a fast 3B-active MoE core into a test-time multi-expert team targeting **Terminal-Bench, SWE-bench Pro, OSWorld, BrowseComp, GPQA Diamond, ARC-AGI, AIME, and MMLU** — combining K=2 parallel consensus drafting (`asyncio.gather`), deterministic AST/JSON/HTML/SVG/GLSL + aesthetic rubric validators, live `WebGuard` citation grounding, an independent Critic/Verifier Expert, and zero-waste conditional self-correction.
 - **4-Tier GPU + RAMDisk + CPU + NVMe Memory Fabric**: Tier-0 `tmpfs` (`/dev/shm`) & bounded in-RAM LRU hot cache (`< 0.05 ms` hits, cutting NVMe TBW write wear by `>90%`), Tier-1 GPU VRAM & Prefix KV routing, Tier-2 CPU Single-Flight request coalescing, and Tier-3 durable **NVMe SQLite WAL + FTS5** persistence.
 - **Hot-Plug Multi-Backend Scaling (`HotPlugBackendPool`)**: Live `POST /v1/modelbank/backends` scale-out and `DELETE /v1/modelbank/backends/<node_id>` graceful drain with **zero dropped requests**, weighted least-inflight routing, and independent per-node circuit breakers.
@@ -117,7 +123,7 @@ Most consumer workstations and laptops have **≤ 12 GB VRAM**. Because `ModelBa
 **ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.3`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
+> - **`ModelBank` Engine & Studio (`v1.1.0`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ---

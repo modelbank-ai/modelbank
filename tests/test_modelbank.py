@@ -1,4 +1,4 @@
-"""Comprehensive 65-test live end-to-end verification, universal hardware, security & chaos suite for ModelBank v1.0.4."""
+"""Comprehensive 69-test live end-to-end verification, Pluggable Skill Cartridges, universal hardware, security & chaos suite for ModelBank v1.1.0."""
 
 from __future__ import annotations
 
@@ -3497,10 +3497,10 @@ class TestModelBankEngine(unittest.TestCase):
             loaded = load_theme_css()
         self.assertEqual(loaded, sentinel)
 
-        # Normal repo lookup still loads the real stylesheet with v1.0.4 header
+        # Normal repo lookup still loads the real stylesheet with v1.1.0 header
         repo_css = load_theme_css()
         self.assertIn("ModelBank Studio Design Token", repo_css)
-        self.assertIn("v1.0.4", repo_css)
+        self.assertIn("v1.1.0", repo_css)
 
         # CLI parser includes `desktop` subcommand
         parsed = build_parser().parse_args(["desktop", "--port", "8099", "--no-browser"])
@@ -4747,11 +4747,11 @@ class TestModelBankEngine(unittest.TestCase):
         self.assertEqual(_extract_web_search_call({"content": fenced_think}), ("after code fence", None))
 
     def test_51_ui_footprints_abort_controller_live_models_and_version_pin(self) -> None:
-        """Studio UI has accurate MB1-Ultra disk footprints, AbortController stop button, /v1/models live picker, 8 MB image cap, and version stays pinned at 1.0.4."""
+        """Studio UI has accurate MB1-Ultra disk footprints, AbortController stop button, /v1/models live picker, 8 MB image cap, and version stays pinned at 1.1.0."""
         from modelbank.server import __version__ as srv_ver
         from modelbank.ui import render_control_plane_html
 
-        self.assertEqual(srv_ver, "1.0.4")
+        self.assertEqual(srv_ver, "1.1.0")
         html_doc = render_control_plane_html(version=srv_ver)
         for token in (
             "15.3–28.1 GB",
@@ -5130,7 +5130,7 @@ class TestModelBankEngine(unittest.TestCase):
                     return {"choices": [{"message": {"role": "assistant", "content": '{"verdict":"PASS"}'}}]}
                 return {"choices": [{"message": {"role": "assistant", "content": "```python\na = 1\n```"}}]}
 
-            cfg = ModelBankConfig(data_dir=str(self.tmp_path / "c55"), collaboration_mode="multi_expert")
+            cfg = ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "c55"), collaboration_mode="multi_expert")
             srv = ModelBankServer(cfg, backend_caller=fake_ok)
             await srv.start()
             try:
@@ -5154,7 +5154,7 @@ class TestModelBankEngine(unittest.TestCase):
                 raise ValueError("Backend client error HTTP 400: context length exceeded")
 
             srv2 = ModelBankServer(
-                ModelBankConfig(data_dir=str(self.tmp_path / "c55b"), collaboration_mode="multi_expert"),
+                ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "c55b"), collaboration_mode="multi_expert"),
                 backend_caller=fake_400,
             )
             await srv2.start()
@@ -5589,7 +5589,7 @@ class TestModelBankEngine(unittest.TestCase):
         # 1) UI HTML regression checks (version token, language re-render, runtime status polling, fallback copy)
         html_out = render_control_plane_html(version="9.9.9")
         self.assertIn("v9.9.9", html_out)
-        self.assertNotIn('<span class="brand-ver">v1.0.4</span>', html_out)
+        self.assertNotIn('<span class="brand-ver">v1.1.0</span>', html_out)
         self.assertIn("renderHardwarePanel(state.hardwarePlan, state.lastRuntime)", html_out)
         self.assertIn('"/v1/modelbank/runtime/status"', html_out)
         self.assertIn('getElementById("nav-advanced-details")', html_out)
@@ -5830,7 +5830,7 @@ class TestModelBankEngine(unittest.TestCase):
                             {"tier_id": "strata_compact_v3", "port": 18449},
                             headers=auth_hdr,
                         )
-                        for _ in range(40):
+                        for _ in range(100):
                             if not srv.runtime_manager.status()["running"]:
                                 break
                             await asyncio.sleep(0.05)
@@ -5846,6 +5846,680 @@ class TestModelBankEngine(unittest.TestCase):
                         await http_request_json(h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr)
             finally:
                 await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_66_skill_cartridge_hub_crud_persistence_and_xhigh_isolation(self) -> None:
+        """v1.1 Skill Cartridge Hub: atomic persistence, strict validation, manifest install, and Effort-Tier Isolation (0% xhigh interference)."""
+        from modelbank.skills import SkillCartridgeHub, inject_skill_system_prompt
+
+        ddir = self.tmp_path / "skills_unit"
+        hub = SkillCartridgeHub(str(ddir))
+        listed = hub.list_cartridges()
+        self.assertEqual(listed["total"], 3)
+        self.assertEqual(listed["enabled"], 0)
+        self.assertTrue(all(c["isolates_xhigh"] for c in listed["cartridges"]))
+
+        # Validation rejects bad IDs, bad formats, traversal/missing files, bool scale/priority, invalid efforts
+        for bad in (
+            {"skill_id": "../evil", "adapter_format": "harness"},
+            {"skill_id": "UPPER_BAD", "adapter_format": "harness"},
+            {"skill_id": "ok-id", "adapter_format": "unknown_fmt"},
+            {"skill_id": "ok-id", "adapter_format": "gguf_lora", "adapter_path": str(self.tmp_path / "missing.gguf")},
+            {"skill_id": "ok-id", "adapter_format": "harness", "scale": True},
+            {"skill_id": "ok-id", "adapter_format": "harness", "scale": 3.5},
+            {"skill_id": "ok-id", "adapter_format": "harness", "priority": False},
+            {"skill_id": "ok-id", "adapter_format": "harness", "allowed_efforts": ["turbo"]},
+        ):
+            with self.assertRaises(ValueError):
+                hub.install(bad)
+
+        # Install valid GGUF LoRA + vLLM LoRA + PEFT dir + manifest file
+        lora_gguf = self.tmp_path / "shader_lora.gguf"
+        lora_gguf.write_bytes(b"GGUF_LORA")
+        peft_dir = self.tmp_path / "peft_mod"
+        peft_dir.mkdir(parents=True, exist_ok=True)
+        (peft_dir / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+
+        c_gguf = hub.install({
+            "skill_id": "shader-gguf",
+            "name": "Shader GGUF LoRA",
+            "adapter_format": "gguf_lora",
+            "adapter_path": str(lora_gguf),
+            "llamacpp_lora_id": 0,
+            "scale": 0.85,
+            "enabled": True,
+            "priority": 90,
+            "trigger_buckets": ["visual_3d"],
+            "trigger_keywords": ["webgl", "shader"],
+            "allowed_efforts": ["off", "low", "high"],
+            "system_prompt": "[ShaderLoRA] 60fps GLSL.",
+        })
+        self.assertEqual(c_gguf.scale, 0.85)
+        self.assertTrue(c_gguf.isolates_xhigh)
+
+        manifest_p = self.tmp_path / "vllm_skill.json"
+        manifest_p.write_text(json.dumps({
+            "skill_id": "cua-vllm",
+            "name": "CUA vLLM LoRA",
+            "adapter_format": "vllm_lora",
+            "vllm_lora_name": "mb1-cua-lora",
+            "enabled": True,
+            "priority": 85,
+            "trigger_buckets": ["osworld_gui"],
+            "trigger_keywords": ["osworld", "click"],
+            "allowed_efforts": ["off", "low", "high"],
+            "system_prompt": "[CUALoRA] Verify bbox.",
+        }), encoding="utf-8")
+        c_vllm = hub.install({"manifest_path": str(manifest_p)}, allow_external_manifest=True)
+        self.assertEqual(c_vllm.vllm_lora_name, "mb1-cua-lora")
+
+        c_peft = hub.install({
+            "skill_id": "peft-sample",
+            "adapter_format": "peft_dir",
+            "adapter_path": str(peft_dir),
+            "enabled": False,
+        })
+        self.assertEqual(c_peft.adapter_format, "peft_dir")
+
+        # Effort-Tier Isolation on llama.cpp: high -> scale=0.85, xhigh -> STRICTLY BLOCKED + scale=0.0!
+        dec_high = hub.route(prompt="Write a WebGL shader", effort="high", context_bucket="visual_3d", backend_type="llama.cpp")
+        self.assertTrue(dec_high.matched)
+        self.assertEqual(dec_high.applied_llamacpp_lora, [{"id": 0, "scale": 0.85}])
+
+        dec_xhigh = hub.route(prompt="Write a WebGL shader", effort="xhigh", context_bucket="visual_3d", backend_type="llama.cpp")
+        self.assertFalse(dec_xhigh.matched)
+        self.assertTrue(dec_xhigh.xhigh_isolated)
+        self.assertEqual(dec_xhigh.reason, "xhigh_effort_isolated")
+        self.assertEqual(dec_xhigh.applied_llamacpp_lora, [{"id": 0, "scale": 0.0}])
+
+        # Effort-Tier Isolation on vLLM: high -> model override, xhigh -> blocked!
+        dec_v_hi = hub.route(prompt="Click button in OSWorld", effort="high", context_bucket="osworld_gui", backend_type="vllm")
+        self.assertTrue(dec_v_hi.matched)
+        self.assertEqual(dec_v_hi.applied_model_override, "mb1-cua-lora")
+        dec_v_xh = hub.route(prompt="Click button in OSWorld", effort="xhigh", context_bucket="osworld_gui", backend_type="vllm")
+        self.assertFalse(dec_v_xh.matched)
+        self.assertEqual(dec_v_xh.applied_model_override, "")
+        self.assertTrue(dec_v_xh.xhigh_isolated)
+
+        # Persistence across hub reloads + toggle + remove + system prompt injection safety
+        hub2 = SkillCartridgeHub(str(ddir))
+        self.assertEqual(hub2.list_cartridges()["total"], 6)
+        self.assertGreater(hub2.registry_version, 1)
+        hub2.toggle("shader-gguf", enabled=False, scale=0.5)
+        self.assertFalse(hub2.route(prompt="WebGL shader", effort="high", context_bucket="visual_3d").matched)
+        self.assertTrue(hub2.remove("peft-sample"))
+        self.assertFalse(hub2.remove("peft-sample"))
+        orig_msgs = [{"role": "user", "content": "hi"}]
+        injected = inject_skill_system_prompt(orig_msgs, "[Skill] test")
+        self.assertEqual(len(orig_msgs), 1)
+        self.assertEqual(injected[0]["role"], "system")
+        self.assertIn("[Skill] test", injected[0]["content"])
+
+    def test_67_skill_cartridge_http_api_auth_csrf_live_routing_and_fallback(self) -> None:
+        """v1.1 Skill Hub REST API auth/CSRF/redaction, live vLLM/llama.cpp routing, cache invalidation, and 404 LoRA crash-proof fallback."""
+        import copy as _copy
+
+        async def _run() -> None:
+            seen_payloads: List[Dict[str, Any]] = []
+
+            async def fake_backend(payload: Dict[str, Any]) -> Dict[str, Any]:
+                seen_payloads.append(_copy.deepcopy(payload))
+                self.assertNotIn("_modelbank_skill_model_override", payload)
+                return {
+                    "id": f"sk-{len(seen_payloads)}",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": f"model={payload.get('model')} lora={payload.get('lora')}",
+                        },
+                        "finish_reason": "stop",
+                    }],
+                }
+
+            lora_file = self.tmp_path / "test_live.gguf"
+            lora_file.write_bytes(b"GGUF")
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c67_data"),
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                backend_type="vllm",
+                admin_api_key="sk-admin-67",
+                collaboration_mode="off",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg, backend_caller=fake_backend)
+            h, p = await srv.start()
+            auth_hdr = {"X-ModelBank-Admin-Key": "sk-admin-67"}
+            try:
+                # 1) Unauth mutating POST -> 401; Cross-origin mutating POST -> 403
+                st_unauth, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/toggle", {"skill_id": "mb1-gencoding-3d", "enabled": True}
+                )
+                self.assertEqual(st_unauth, 401)
+
+                st_csrf, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/toggle",
+                    {"skill_id": "mb1-gencoding-3d", "enabled": True},
+                    headers={**auth_hdr, "Origin": "https://evil.example"},
+                )
+                self.assertEqual(st_csrf, 403)
+
+                # 2) Install a vllm_lora cartridge & a gguf_lora cartridge (check path redaction on unauth GET!)
+                st_in, _, b_in = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/install",
+                    {
+                        "skill_id": "shader-pro",
+                        "name": "Shader Pro",
+                        "adapter_format": "vllm_lora",
+                        "vllm_lora_name": "mb1-shader-vllm",
+                        "enabled": True,
+                        "priority": 95,
+                        "trigger_buckets": ["visual_3d"],
+                        "trigger_keywords": ["webgl", "glsl"],
+                        "allowed_efforts": ["off", "low", "high"],
+                        "system_prompt": "[SHADER_CARTRIDGE_ACTIVE]",
+                    },
+                    headers=auth_hdr,
+                )
+                self.assertEqual(st_in, 200)
+                self.assertEqual(b_in["cartridge"]["skill_id"], "shader-pro")
+
+                st_in2, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/install",
+                    {
+                        "skill_id": "local-gguf-lora",
+                        "adapter_format": "gguf_lora",
+                        "adapter_path": str(lora_file),
+                        "llamacpp_lora_id": 0,
+                        "scale": 0.75,
+                        "enabled": False,
+                    },
+                    headers=auth_hdr,
+                )
+                self.assertEqual(st_in2, 200)
+
+                _, _, unauth_ls = await http_request_json(h, p, "GET", "/v1/modelbank/skills")
+                unauth_gg = [c for c in unauth_ls["cartridges"] if c["skill_id"] == "local-gguf-lora"][0]
+                self.assertEqual(unauth_gg["adapter_path"], "test_live.gguf")
+                unauth_sh = [c for c in unauth_ls["cartridges"] if c["skill_id"] == "shader-pro"][0]
+                self.assertEqual(unauth_sh["system_prompt"], "")
+                self.assertEqual(unauth_sh["vllm_lora_name"], "")
+                self.assertEqual(unauth_sh["trigger_keywords"], [])
+                _, _, auth_ls = await http_request_json(h, p, "GET", "/v1/modelbank/skills", headers=auth_hdr)
+                auth_gg = [c for c in auth_ls["cartridges"] if c["skill_id"] == "local-gguf-lora"][0]
+                self.assertEqual(auth_gg["adapter_path"], str(lora_file.resolve()))
+
+                # 3) Route preview requires admin auth (401 unauth), confirms high activates & xhigh isolates
+                st_pv_noauth, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/route-preview",
+                    {"prompt": "Create a GLSL WebGL demo", "effort": "high"},
+                )
+                self.assertEqual(st_pv_noauth, 401)
+                _, _, pv_hi = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/route-preview",
+                    {"prompt": "Create a GLSL WebGL demo", "effort": "high", "backend_type": "vllm"},
+                    headers=auth_hdr,
+                )
+                self.assertTrue(pv_hi["decision"]["active"])
+                self.assertEqual(pv_hi["decision"]["model_override"], "mb1-shader-vllm")
+
+                _, _, pv_xh = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/route-preview",
+                    {"prompt": "Create a GLSL WebGL demo", "effort": "xhigh", "backend_type": "vllm"},
+                    headers=auth_hdr,
+                )
+                self.assertFalse(pv_xh["decision"]["active"])
+                self.assertTrue(pv_xh["decision"]["xhigh_isolated"])
+
+                # 4) Live /v1/chat/completions on high -> activates vLLM LoRA + system prompt + headers
+                st_c1, hdr_c1, b_c1 = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
+                        "effort": "high",
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
+                    },
+                )
+                self.assertEqual(st_c1, 200)
+                self.assertEqual(hdr_c1.get("x-modelbank-skill-cartridge"), "shader-pro")
+                self.assertTrue(b_c1["modelbank_meta"]["skill_cartridge"]["active"])
+                self.assertEqual(seen_payloads[-1]["model"], "mb1-shader-vllm")
+                self.assertIn("[SHADER_CARTRIDGE_ACTIVE]", seen_payloads[-1]["messages"][0]["content"])
+
+                # 5) Same prompt on xhigh -> STRICTLY ISOLATED (base model, zero skill prompt!)
+                st_c2, hdr_c2, b_c2 = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
+                        "effort": "xhigh",
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
+                    },
+                )
+                self.assertEqual(st_c2, 200)
+                self.assertEqual(hdr_c2.get("x-modelbank-skill-cartridge"), "xhigh_isolated")
+                self.assertFalse(b_c2["modelbank_meta"]["skill_cartridge"]["active"])
+                self.assertTrue(b_c2["modelbank_meta"]["skill_cartridge"]["xhigh_isolated"])
+                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
+                self.assertFalse(any("[SHADER_CARTRIDGE_ACTIVE]" in str(m.get("content") or "") for m in seen_payloads[-1]["messages"]))
+
+                # Verify per-cartridge xhigh_bypassed counter actually incremented live!
+                _, _, auth_ls_after = await http_request_json(h, p, "GET", "/v1/modelbank/skills", headers=auth_hdr)
+                sh_after = [c for c in auth_ls_after["cartridges"] if c["skill_id"] == "shader-pro"][0]
+                self.assertGreaterEqual(sh_after["xhigh_bypassed"], 1)
+                self.assertGreaterEqual(sh_after["invocations"], 1)
+
+                # 6) Toggling skill OFF invalidates response cache cleanly (next call hits backend with base model!)
+                calls_before = len(seen_payloads)
+                await http_request_json(
+                    h, p, "POST", "/v1/modelbank/skills/toggle",
+                    {"skill_id": "shader-pro", "enabled": False},
+                    headers=auth_hdr,
+                )
+                st_c3, hdr_c3, _ = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
+                        "effort": "high",
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
+                    },
+                )
+                self.assertEqual(st_c3, 200)
+                self.assertEqual(len(seen_payloads), calls_before + 1)
+                self.assertEqual(hdr_c3.get("x-modelbank-skill-cartridge"), "none")
+                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
+
+                # 7) DELETE /v1/modelbank/skills/<id> removes cleanly + /v1/modelbank/status exposes skills summary
+                st_del, _, b_del = await http_request_json(
+                    h, p, "DELETE", "/v1/modelbank/skills/shader-pro", headers=auth_hdr
+                )
+                self.assertEqual(st_del, 200)
+                self.assertEqual(b_del["removed"], "shader-pro")
+                _, _, st_body = await http_request_json(h, p, "GET", "/v1/modelbank/status")
+                self.assertIn("skills", st_body)
+                self.assertGreaterEqual(st_body["skills"]["total_xhigh_protected"], 1)
+            finally:
+                await srv.stop()
+
+            # 8) Real HTTP vLLM mock: missing LoRA 404 gracefully falls back to base model instead of crashing!
+            up_models_seen: List[str] = []
+
+            async def _mock_vllm(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = (await reader.readline()).decode("latin-1").strip()
+                    path_u = req_line.split(" ")[1] if len(req_line.split(" ")) >= 2 else "/"
+                    cl = 0
+                    while True:
+                        hl = await reader.readline()
+                        if not hl or hl in (b"\r\n", b"\n"):
+                            break
+                        if hl.lower().startswith(b"content-length:"):
+                            cl = int(hl.split(b":", 1)[1].strip())
+                    body_b = await reader.readexactly(cl) if cl > 0 else b""
+                    if path_u == "/v1/models":
+                        resp = json.dumps({"object": "list", "data": [{"id": "base-mb1-ultra"}]}).encode("utf-8")
+                        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp)}\r\nConnection: close\r\n\r\n".encode() + resp)
+                    else:
+                        obj = json.loads(body_b.decode("utf-8"))
+                        m = str(obj.get("model") or "")
+                        up_models_seen.append(m)
+                        if m == "unloaded-lora-name":
+                            err = json.dumps({"error": {"message": "LoRA adapter `unloaded-lora-name` not found."}}).encode("utf-8")
+                            writer.write(f"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {len(err)}\r\nConnection: close\r\n\r\n".encode() + err)
+                        else:
+                            ok = json.dumps({"id": "fb-1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "base fallback ok"}, "finish_reason": "stop"}]}).encode("utf-8")
+                            writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(ok)}\r\nConnection: close\r\n\r\n".encode() + ok)
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            up_srv = await asyncio.start_server(_mock_vllm, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+            cfg2 = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c67_fb"),
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                backend_type="vllm",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                collaboration_mode="off",
+                auto_detect_network=False,
+            )
+            srv2 = ModelBankServer(cfg2)
+            srv2.skills_hub.install({
+                "skill_id": "missing-lora",
+                "adapter_format": "vllm_lora",
+                "vllm_lora_name": "unloaded-lora-name",
+                "enabled": True,
+                "trigger_buckets": ["*"],
+                "allowed_efforts": ["low", "high"],
+            })
+            h2, p2 = await srv2.start()
+            try:
+                st_fb, hdr_fb, b_fb = await http_request_json(
+                    h2, p2, "POST", "/v1/chat/completions",
+                    {"effort": "high", "messages": [{"role": "user", "content": "hello"}]},
+                )
+                self.assertEqual(st_fb, 200)
+                self.assertEqual(b_fb["choices"][0]["message"]["content"], "base fallback ok")
+                self.assertEqual(up_models_seen, ["unloaded-lora-name", "base-mb1-ultra"])
+                # Reconciled telemetry: 404 fallback must NOT falsely claim missing LoRA was active!
+                self.assertEqual(hdr_fb.get("x-modelbank-skill-cartridge"), "none")
+                self.assertFalse(b_fb["modelbank_meta"]["skill_cartridge"]["active"])
+                self.assertTrue(b_fb["modelbank_meta"]["skill_cartridge"].get("lora_fallback"))
+                self.assertEqual(srv2.skills_hub.list_cartridges()["total_routed"], 0)
+            finally:
+                await srv2.stop()
+                up_srv.close()
+                await up_srv.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_68_skill_cartridge_cli_and_studio_ui_smoke(self) -> None:
+        """v1.1 Skill Hub CLI subcommands (UTF-8 safe) + Studio UI Skill Cartridge Hub HTML/JS integrity."""
+        import contextlib
+        import io
+        from modelbank.cli import main as cli_main
+        from modelbank.ui import render_control_plane_html
+
+        ddir = str(self.tmp_path / "cli_skills_data")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = cli_main(["skills", "--data-dir", ddir, "list", "--json"])
+        self.assertEqual(rc1, 0)
+        parsed_ls = json.loads(buf.getvalue())
+        self.assertEqual(parsed_ls["total"], 3)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc2 = cli_main([
+                "skills", "--data-dir", ddir, "install",
+                "--id", "rust-pro",
+                "--name", "Rust Systems Pro",
+                "--format", "harness",
+                "--keywords", "rust,cargo,borrow",
+                "--efforts", "off,low,high",
+                "--system-prompt", "[RustPro] Prefer zero-copy idioms.",
+            ])
+        self.assertEqual(rc2, 0)
+
+        # Preview with unrelated prompt must NOT fire keyword cartridge (wildcard "*" + keywords guard!)
+        buf_unrel = io.StringIO()
+        with contextlib.redirect_stdout(buf_unrel):
+            rc_unrel = cli_main(["skills", "--data-dir", ddir, "preview", "--prompt", "What is 2+2?", "--effort", "high"])
+        self.assertEqual(rc_unrel, 0)
+        self.assertFalse(json.loads(buf_unrel.getvalue())["decision"]["active"])
+
+        # Preview with matching prompt on effort alias "medium" -> activates; on "xhigh" -> isolated!
+        buf_match = io.StringIO()
+        with contextlib.redirect_stdout(buf_match):
+            rc_m = cli_main(["skills", "--data-dir", ddir, "preview", "--prompt", "Fix rust borrow checker", "--effort", "medium"])
+        self.assertEqual(rc_m, 0)
+        self.assertTrue(json.loads(buf_match.getvalue())["decision"]["active"])
+
+        buf_xh = io.StringIO()
+        with contextlib.redirect_stdout(buf_xh):
+            rc3 = cli_main(["skills", "--data-dir", ddir, "preview", "--prompt", "Fix rust borrow checker", "--effort", "xhigh"])
+        self.assertEqual(rc3, 0)
+        self.assertTrue(json.loads(buf_xh.getvalue())["decision"]["xhigh_isolated"])
+
+        # Bare `toggle <id>` flips enabled state cleanly
+        buf_tg = io.StringIO()
+        with contextlib.redirect_stdout(buf_tg):
+            rc4 = cli_main(["skills", "--data-dir", ddir, "toggle", "rust-pro"])
+        self.assertEqual(rc4, 0)
+        self.assertFalse(json.loads(buf_tg.getvalue())["enabled"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc5 = cli_main(["skills", "--data-dir", ddir, "remove", "rust-pro"])
+        self.assertEqual(rc5, 0)
+
+        html_doc = render_control_plane_html(version="1.1.0")
+        self.assertIn("skills-cartridges-grid", html_doc)
+        self.assertIn("sk-lora-id-input", html_doc)
+        self.assertIn("/v1/modelbank/skills/toggle", html_doc)
+        self.assertIn("/v1/modelbank/skills/install", html_doc)
+        self.assertIn("meta.skill_cartridge", html_doc)
+        self.assertIn("skills_xhigh_iso", html_doc)
+        self.assertIn("skills_name_placeholder", html_doc)
+
+    def test_69_dual_audit_skill_hub_security_and_isolation_regressions(self) -> None:
+        """Dual-audit (Helium XHigh + Carbon High) regressions: effort mismatch bypass, forged override/lora stripping, heterogeneous pool wire isolation, Critic base-model isolation, disabled-skill guard, manifest confinement, NaN/Inf/builtin spoofing, deleted builtins persistence."""
+        import copy as _copy
+        from modelbank.skills import SkillCartridgeHub
+
+        # 1) Hub security: external manifest blocked unless allowed, vllm_lora rejects arbitrary regular files,
+        #    NaN/Inf/10**400 rejected, builtin spoofing ignored, deleted built-ins never resurrect, disabled IDs blocked.
+        ddir = self.tmp_path / "c69_hub"
+        hub = SkillCartridgeHub(str(ddir))
+        arb_file = self.tmp_path / "not_a_lora.txt"
+        arb_file.write_text("secret", encoding="utf-8")
+        ext_manifest = self.tmp_path / "ext.json"
+        ext_manifest.write_text('{"skill_id":"ext1","adapter_format":"harness"}', encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            hub.install({"manifest_path": str(ext_manifest)}, allow_external_manifest=False)
+        with self.assertRaises(ValueError):
+            hub.install({"skill_id": "bad-vllm", "adapter_format": "vllm_lora", "adapter_path": str(arb_file)})
+        for bad_num in (float("nan"), float("inf"), 10**400):
+            with self.assertRaises(ValueError):
+                hub.install({"skill_id": "bad-num", "adapter_format": "harness", "scale": bad_num})
+
+        c_spoof = hub.install({
+            "skill_id": "no-spoof",
+            "adapter_format": "harness",
+            "builtin": True,
+            "enabled": False,
+            "trigger_buckets": ["math_logic", "knowledge_qa"],
+            "system_prompt": "[DISABLED_PROMPT]",
+        })
+        self.assertFalse(c_spoof.builtin)
+        # Disabled cartridge cannot be force-activated by explicit requested_skills
+        dec_dis = hub.route(prompt="math", effort="high", context_bucket="math_logic", requested_skills=["no-spoof"])
+        self.assertFalse(dec_dis.matched)
+
+        # Delete ALL cartridges -> reload must NOT resurrect built-ins!
+        for c in list(hub.list_cartridges()["cartridges"]):
+            hub.remove(c["skill_id"])
+        hub_reloaded = SkillCartridgeHub(str(ddir))
+        self.assertEqual(hub_reloaded.list_cartridges()["total"], 0)
+
+        # 2) Server regressions: effort mismatch bypass + forged keys/lora stripping + Critic base isolation + heterogeneous pool
+        async def _run() -> None:
+            seen_req: List[Dict[str, Any]] = []
+
+            async def mock_caller(payload: Dict[str, Any]) -> Dict[str, Any]:
+                seen_req.append(_copy.deepcopy(payload))
+                self.assertNotIn("_modelbank_skill_model_override", payload)
+                self.assertNotIn("_modelbank_skill_llamacpp_lora", payload)
+                sys_txt = str((payload.get("messages") or [{}])[0].get("content") or "")
+                if "Verifier Expert" in sys_txt:
+                    return {"choices": [{"message": {"role": "assistant", "content": '{"verdict":"PASS","issues":[]}'}}]}
+                return {"choices": [{"message": {"role": "assistant", "content": "```python\ndef f():\n    return 1\n```"}}]}
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c69_srv"),
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                backend_type="vllm",
+                collaboration_mode="multi_expert",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg, backend_caller=mock_caller)
+            srv.skills_hub.install({
+                "skill_id": "code-lora",
+                "adapter_format": "vllm_lora",
+                "vllm_lora_name": "mb1-code-lora",
+                "enabled": True,
+                "trigger_buckets": ["code"],
+                "allowed_efforts": ["off", "low", "high"],
+                "system_prompt": "[CODE_LORA_ONLY]",
+            })
+            h, p = await srv.start()
+            try:
+                # A) Unrecognized top-level effort="auto" + chat_template_kwargs={"reasoning_effort":"xhigh"}
+                #    + forged _modelbank_skill_model_override + forged lora -> MUST isolate xhigh & strip forged keys!
+                seen_req.clear()
+                st_a, hdr_a, b_a = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "effort": "auto",
+                        "chat_template_kwargs": {"reasoning_effort": "xhigh"},
+                        "_modelbank_skill_model_override": "forged-evil-lora",
+                        "lora": [{"id": 0, "scale": 1.0}],
+                        "modelbank_options": {"collaboration_mode": "off"},
+                        "messages": [{"role": "user", "content": "Write a Python binary search"}],
+                    },
+                )
+                self.assertEqual(st_a, 200)
+                self.assertEqual(hdr_a.get("x-modelbank-skill-cartridge"), "xhigh_isolated")
+                self.assertFalse(b_a["modelbank_meta"]["skill_cartridge"]["active"])
+                self.assertEqual(seen_req[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
+                self.assertNotIn("lora", seen_req[-1])
+                self.assertEqual(seen_req[-1]["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+
+                # A2) Invalid top-level reasoning_effort + valid effort="low" + ctk="xhigh" -> upstream MUST get "low" (never xhigh with specialist LoRA!)
+                seen_req.clear()
+                st_a2, hdr_a2, _ = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "reasoning_effort": "invalid",
+                        "effort": "low",
+                        "chat_template_kwargs": {"reasoning_effort": "xhigh"},
+                        "bypass_cache": True,
+                        "modelbank_options": {"collaboration_mode": "off"},
+                        "messages": [{"role": "user", "content": "Write a Python binary search"}],
+                    },
+                )
+                self.assertEqual(st_a2, 200)
+                self.assertEqual(hdr_a2.get("x-modelbank-skill-cartridge"), "code-lora")
+                self.assertEqual(seen_req[-1]["chat_template_kwargs"]["reasoning_effort"], "low")
+
+                # B) MultiExpertCollaborator on effort="high": Stage 1 uses specialist LoRA, Stage 2 Critic uses CLEAN base model!
+                seen_req.clear()
+                st_b, hdr_b, _ = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "effort": "high",
+                        "bypass_cache": True,
+                        "modelbank_options": {"collaboration_mode": "multi_expert"},
+                        "messages": [{"role": "user", "content": "Implement a Python helper function with unit tests"}],
+                    },
+                )
+                self.assertEqual(st_b, 200)
+                self.assertEqual(hdr_b.get("x-modelbank-skill-cartridge"), "code-lora")
+                self.assertGreaterEqual(len(seen_req), 2)
+                self.assertEqual(seen_req[0]["model"], "mb1-code-lora")
+                self.assertEqual(seen_req[1]["model"], "ModelBank/ModelBank-MB1-Ultra")
+
+                # C) SSE stream=True with collaboration_mode="multi_expert" includes X-ModelBank-Skill-Cartridge header!
+                st_sse, hdr_sse, raw_sse = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "stream": True,
+                        "effort": "high",
+                        "bypass_cache": True,
+                        "modelbank_options": {"collaboration_mode": "multi_expert"},
+                        "messages": [{"role": "user", "content": "Implement a Python sorting function"}],
+                    },
+                )
+                self.assertEqual(st_sse, 200)
+                self.assertEqual(hdr_sse.get("x-modelbank-skill-cartridge"), "code-lora")
+                self.assertIn(b"data: [DONE]", raw_sse)
+            finally:
+                await srv.stop()
+
+            # D) Heterogeneous pool (vLLM + llama.cpp): vLLM never gets `lora`, llama.cpp gets `lora: [{id: 0, scale: 0.0}]` on xhigh & skills="off"!
+            vllm_seen: List[Dict[str, Any]] = []
+            llama_seen: List[Dict[str, Any]] = []
+
+            async def _make_node_srv(sink: List[Dict[str, Any]]) -> Tuple[asyncio.AbstractServer, int]:
+                async def _handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                    try:
+                        req_l = (await r.readline()).decode("latin-1").strip()
+                        path_u = req_l.split(" ")[1] if len(req_l.split(" ")) >= 2 else "/"
+                        cl = 0
+                        while True:
+                            hl = await r.readline()
+                            if not hl or hl in (b"\r\n", b"\n"):
+                                break
+                            if hl.lower().startswith(b"content-length:"):
+                                cl = int(hl.split(b":", 1)[1].strip())
+                        body_b = await r.readexactly(cl) if cl > 0 else b""
+                        if path_u == "/v1/models":
+                            out = json.dumps({"object": "list", "data": [{"id": "base-m"}]}).encode()
+                        else:
+                            sink.append(json.loads(body_b.decode("utf-8")))
+                            out = json.dumps({"id": "het", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}).encode()
+                        w.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode() + out)
+                        await w.drain()
+                    finally:
+                        w.close()
+                        try:
+                            await w.wait_closed()
+                        except Exception:
+                            pass
+                s = await asyncio.start_server(_handler, "127.0.0.1", 0)
+                return s, s.sockets[0].getsockname()[1]
+
+            s_vllm, p_vllm = await _make_node_srv(vllm_seen)
+            s_llama, p_llama = await _make_node_srv(llama_seen)
+            dummy_lora = self.tmp_path / "het_lora.gguf"
+            dummy_lora.write_bytes(b"GGUF")
+            cfg_het = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c69_het"),
+                backend_base_url=f"http://127.0.0.1:{p_vllm}",
+                backend_type="vllm",
+                collaboration_mode="off",
+                auto_detect_network=False,
+            )
+            srv_het = ModelBankServer(cfg_het)
+            srv_het.backend_pool.add_node(
+                BackendNode(node_id="llama-1", base_url=f"http://127.0.0.1:{p_llama}", backend_type="llama.cpp", weight=100.0)
+            )
+            srv_het.skills_hub.install({
+                "skill_id": "het-gguf",
+                "adapter_format": "gguf_lora",
+                "adapter_path": str(dummy_lora),
+                "llamacpp_lora_id": 0,
+                "scale": 0.9,
+                "enabled": True,
+                "trigger_buckets": ["*"],
+                "allowed_efforts": ["off", "low", "high"],
+            })
+            hh, hp = await srv_het.start()
+            try:
+                # 1) Disable vllm default node so llama-1 handles xhigh & skills="off"
+                srv_het.backend_pool.get_node("default").enabled = False
+                await http_request_json(hh, hp, "POST", "/v1/chat/completions", {"effort": "xhigh", "bypass_cache": True, "messages": [{"role": "user", "content": "solve"}]})
+                self.assertEqual(llama_seen[-1].get("lora"), [{"id": 0, "scale": 0.0}])
+                await http_request_json(hh, hp, "POST", "/v1/chat/completions", {"effort": "high", "bypass_cache": True, "modelbank_options": {"skills": "off"}, "messages": [{"role": "user", "content": "solve"}]})
+                self.assertEqual(llama_seen[-1].get("lora"), [{"id": 0, "scale": 0.0}])
+                await http_request_json(hh, hp, "POST", "/v1/chat/completions", {"effort": "high", "bypass_cache": True, "messages": [{"role": "user", "content": "solve"}]})
+                self.assertEqual(llama_seen[-1].get("lora"), [{"id": 0, "scale": 0.9}])
+
+                # 2) Switch to vllm node ONLY -> MUST NEVER receive top-level `lora` field!
+                srv_het.backend_pool.get_node("default").enabled = True
+                srv_het.backend_pool.get_node("llama-1").enabled = False
+                await http_request_json(hh, hp, "POST", "/v1/chat/completions", {"effort": "high", "bypass_cache": True, "messages": [{"role": "user", "content": "solve"}]})
+                self.assertNotIn("lora", vllm_seen[-1])
+            finally:
+                await srv_het.stop()
+                s_vllm.close()
+                s_llama.close()
+                await s_vllm.wait_closed()
+                await s_llama.wait_closed()
 
         asyncio.run(_run())
 

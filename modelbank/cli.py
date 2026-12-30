@@ -27,11 +27,27 @@ from .desktop import (
     DEFAULT_WINDOW_WIDTH,
     launch_desktop,
 )
+from .collaborator import classify_task_profile
+from .evolve_loop import AdaptiveBanditRouter
 from .hardware import build_hardware_plan, detect_hardware
 from .ram_cache import probe_ramdisk_availability
 from .runtime_manager import ManagedRuntimeManager
 from .server import __version__, run_server
+from .skills import SkillCartridgeHub
 from .storage import DiskEvolveStore
+
+
+def _print_utf8(text: str) -> None:
+    """Print UTF-8 safely even on Windows cp1252 consoles (avoids UnicodeEncodeError on CJK JSON)."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write((text + "\n").encode("utf-8", errors="replace"))
+            buf.flush()
+        else:
+            print(text.encode("ascii", errors="backslashreplace").decode("ascii"))
 
 
 def _check_sqlite_fts5() -> TupleResult:
@@ -149,7 +165,7 @@ def run_doctor(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modelbank",
-        description="ModelBank Engine v1.0.4 — Zero-Dependency, Universal Low-VRAM & Cross-Hardware Self-Evolving Serving Engine",
+        description="ModelBank Engine v1.1.0 — Zero-Dependency, Pluggable Skill Cartridges & Universal Low-VRAM Self-Evolving Serving Engine",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -284,6 +300,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doc.add_argument("--json", action="store_true", help="Emit structured JSON diagnostics")
 
+    # modelbank skills (Pluggable Hot-Swappable Skill Cartridge Hub)
+    p_sk = sub.add_parser(
+        "skills",
+        help="Manage pluggable hot-swappable Skill Cartridges (effort-isolated LoRA / harness modules)",
+    )
+    p_sk.add_argument("--data-dir", default="./modelbank_data", help="ModelBank data directory (default: ./modelbank_data)")
+    sk_sub = p_sk.add_subparsers(dest="skills_action")
+
+    p_sk_ls = sk_sub.add_parser("list", help="List installed Skill Cartridges")
+    p_sk_ls.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_sk_in = sk_sub.add_parser("install", help="Install or update a Skill Cartridge")
+    p_sk_in.add_argument("--manifest", default="", help="Optional .json cartridge manifest path")
+    p_sk_in.add_argument("--id", dest="skill_id", default=None, help="Unique lowercase skill_id")
+    p_sk_in.add_argument("--name", default=None, help="Human-readable display name")
+    p_sk_in.add_argument("--format", dest="adapter_format", default=None, choices=("harness", "vllm_lora", "gguf_lora", "peft_dir"))
+    p_sk_in.add_argument("--adapter-path", default=None, help="Path to local PEFT dir or .gguf LoRA file")
+    p_sk_in.add_argument("--vllm-lora-name", default=None, help="Registered vLLM --lora-modules name")
+    p_sk_in.add_argument("--llamacpp-lora-id", type=int, default=None, help="llama-server LoRA index ID")
+    p_sk_in.add_argument("--scale", type=float, default=None, help="Adapter scale in [0.0, 2.0]")
+    p_sk_in.add_argument("--priority", type=int, default=None, help="Priority in [0, 1000]")
+    p_sk_in.add_argument("--efforts", default=None, help="Allowed efforts CSV (default: off,low,high — isolates xhigh)")
+    p_sk_in.add_argument("--buckets", default=None, help="Trigger context buckets CSV (default: *)")
+    p_sk_in.add_argument("--keywords", default=None, help="Trigger keywords CSV")
+    p_sk_in.add_argument("--system-prompt", default=None, help="Optional harness instruction injected on match")
+    p_sk_in.add_argument("--disabled", action="store_true", help="Install in disabled state")
+
+    p_sk_tg = sk_sub.add_parser("toggle", help="Enable, disable, or tune a Skill Cartridge")
+    p_sk_tg.add_argument("skill_id", help="Skill cartridge ID")
+    tg_grp = p_sk_tg.add_mutually_exclusive_group()
+    tg_grp.add_argument("--enable", action="store_true", help="Enable cartridge")
+    tg_grp.add_argument("--disable", action="store_true", help="Disable cartridge")
+    p_sk_tg.add_argument("--scale", type=float, default=None, help="New scale in [0.0, 2.0]")
+    p_sk_tg.add_argument("--priority", type=int, default=None, help="New priority in [0, 1000]")
+    p_sk_tg.add_argument("--efforts", default="", help="New allowed efforts CSV")
+
+    p_sk_rm = sk_sub.add_parser("remove", help="Remove a Skill Cartridge")
+    p_sk_rm.add_argument("skill_id", help="Skill cartridge ID")
+
+    p_sk_pv = sk_sub.add_parser("preview", help="Dry-run effort-isolated routing preview for a prompt")
+    p_sk_pv.add_argument("--prompt", required=True, help="Sample user prompt")
+    p_sk_pv.add_argument("--effort", default="high", choices=("off", "none", "low", "minimal", "medium", "high", "xhigh"))
+    p_sk_pv.add_argument("--bucket", default="", help="Context bucket (auto-classified from --prompt when omitted)")
+    p_sk_pv.add_argument("--backend-type", default="custom", choices=VALID_BACKEND_TYPES)
+
     return parser
 
 
@@ -415,6 +476,106 @@ def main(argv: Optional[List[str]] = None) -> int:
             ramdisk_dir=args.ramdisk_dir,
             as_json=bool(args.json),
         )
+
+    if args.command == "skills":
+        act = args.skills_action or "list"
+        try:
+            hub = SkillCartridgeHub(args.data_dir)
+            if act == "list":
+                data = hub.list_cartridges()
+                if getattr(args, "json", False):
+                    _print_utf8(json.dumps(data, indent=2, ensure_ascii=False))
+                else:
+                    _print_utf8(f"ModelBank Skill Cartridge Hub (v{data['registry_version']}, {data['enabled']}/{data['total']} enabled)")
+                    _print_utf8("-" * 72)
+                    for c in data["cartridges"]:
+                        st = "ON " if c["enabled"] else "OFF"
+                        iso = "xhigh-ISOLATED" if c["isolates_xhigh"] else "ALL-EFFORTS"
+                        _print_utf8(f"  [{st}] {c['skill_id']:22s} | {c['adapter_format']:9s} | scale={c['scale']:.2f} | {iso} | {c['name']}")
+                return 0
+            if act == "install":
+                payload: Dict[str, Any] = {}
+                if args.manifest:
+                    payload["manifest_path"] = args.manifest
+                if args.skill_id is not None:
+                    payload["skill_id"] = args.skill_id
+                if args.name is not None:
+                    payload["name"] = args.name
+                if args.adapter_format is not None:
+                    payload["adapter_format"] = args.adapter_format
+                elif not args.manifest:
+                    payload["adapter_format"] = "harness"
+                if args.adapter_path is not None:
+                    payload["adapter_path"] = args.adapter_path
+                if args.vllm_lora_name is not None:
+                    payload["vllm_lora_name"] = args.vllm_lora_name
+                if args.llamacpp_lora_id is not None:
+                    payload["llamacpp_lora_id"] = args.llamacpp_lora_id
+                if args.scale is not None:
+                    payload["scale"] = args.scale
+                if args.priority is not None:
+                    payload["priority"] = args.priority
+                if args.efforts is not None:
+                    payload["allowed_efforts"] = [x.strip() for x in args.efforts.split(",") if x.strip()]
+                if args.buckets is not None:
+                    payload["trigger_buckets"] = [x.strip() for x in args.buckets.split(",") if x.strip()]
+                if args.keywords is not None:
+                    payload["trigger_keywords"] = [x.strip() for x in args.keywords.split(",") if x.strip()]
+                if args.system_prompt is not None:
+                    payload["system_prompt"] = args.system_prompt
+                if args.disabled:
+                    payload["enabled"] = False
+                elif not args.manifest:
+                    payload["enabled"] = True
+                cart = hub.install(payload, replace=True, allow_external_manifest=True)
+                _print_utf8(json.dumps(cart.to_dict(), indent=2, ensure_ascii=False))
+                return 0
+            if act == "toggle":
+                en = True if args.enable else (False if args.disable else None)
+                effs = [x.strip() for x in args.efforts.split(",") if x.strip()] if args.efforts else None
+                if en is None and args.scale is None and args.priority is None and effs is None:
+                    # Bare `modelbank skills toggle <id>` flips enabled state cleanly
+                    cur = [c for c in hub.list_cartridges()["cartridges"] if c["skill_id"] == args.skill_id]
+                    if not cur:
+                        raise KeyError(f"Skill cartridge not found: {args.skill_id}")
+                    en = not bool(cur[0]["enabled"])
+                cart = hub.toggle(
+                    args.skill_id,
+                    enabled=en,
+                    scale=args.scale,
+                    priority=args.priority,
+                    allowed_efforts=effs,
+                )
+                _print_utf8(json.dumps(cart.to_dict(), indent=2, ensure_ascii=False))
+                return 0
+            if act == "remove":
+                ok = hub.remove(args.skill_id)
+                if not ok:
+                    print(f"[ModelBank] Skill cartridge not found: {args.skill_id}", file=sys.stderr)
+                    return 1
+                _print_utf8(json.dumps({"status": "ok", "removed": args.skill_id}, ensure_ascii=False))
+                return 0
+            if act == "preview":
+                bucket_s = args.bucket.strip() if args.bucket else AdaptiveBanditRouter.classify_context(args.prompt)
+                prof_s = classify_task_profile(args.prompt)
+                dec = hub.route(
+                    prompt=args.prompt,
+                    effort=args.effort,
+                    context_bucket=bucket_s,
+                    task_profile=prof_s,
+                    backend_type=args.backend_type,
+                    record_stats=False,
+                )
+                _print_utf8(json.dumps({
+                    "decision": dec.to_meta(),
+                    "applied_llamacpp_lora": dec.applied_llamacpp_lora,
+                    "has_system_prompt": bool(dec.applied_system_prompt),
+                }, indent=2, ensure_ascii=False))
+                return 0
+        except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+            print(f"[ModelBank] Skill error: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.command == "capsule-export":
         cfg = ModelBankConfig(data_dir=args.data_dir)

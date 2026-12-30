@@ -44,6 +44,11 @@ from .evolve_loop import (
 from .omni_experts import ExpertSpec, OmniExpertCoordinator
 from .ram_cache import RamDiskHotCache
 from .runtime_manager import ManagedRuntimeManager
+from .skills import (
+    SkillCartridgeHub,
+    SkillRouteDecision,
+    inject_skill_system_prompt,
+)
 from .storage import DiskEvolveStore, normalize_text
 from .tool_guard import (
     _excluded_spans,
@@ -54,7 +59,7 @@ from .tool_guard import (
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.0.4"
+__version__ = "1.1.0"
 
 MAX_REQ_BYTES = 32 * 1024 * 1024
 MAX_RESP_BYTES = 16 * 1024 * 1024
@@ -158,6 +163,58 @@ def _sanitize_upstream_error(raw_data: Any, status_code: int) -> str:
     if clean:
         return f"Backend client error HTTP {status_code}: {clean}"
     return f"Backend client error HTTP {status_code}"
+
+
+def _resolve_effective_effort_tier(
+    req_body: Dict[str, Any],
+    bandit_effort: Optional[Any] = None,
+) -> Tuple[str, str]:
+    """Resolve canonical 4-tier effort consistently across Skill routing & upstream payload.
+
+    Returns (canonical_tier, explicit_recognized_tier_or_empty).
+    Guaranteed identical precedence to `_apply_reasoning_effort`:
+      recognized top-level (`reasoning_effort` / `effort`) > `chat_template_kwargs.reasoning_effort` > bandit > "low".
+    """
+    raw_ctk = req_body.get("chat_template_kwargs")
+    ctk = raw_ctk if isinstance(raw_ctk, dict) else {}
+
+    top_tier = ""
+    for key in ("reasoning_effort", "effort"):
+        val = req_body.get(key)
+        if isinstance(val, str) and val.strip():
+            cand = _EFFORT_TO_TIER.get(val.strip().lower(), "")
+            if cand:
+                top_tier = cand
+                break
+
+    ctk_tier = ""
+    ctk_val = ctk.get("reasoning_effort")
+    if isinstance(ctk_val, str) and ctk_val.strip():
+        ctk_tier = _EFFORT_TO_TIER.get(ctk_val.strip().lower(), "")
+
+    bandit_tier = _EFFORT_TO_TIER.get(str(bandit_effort or "").strip().lower(), "")
+    explicit_tier = top_tier or ctk_tier
+    canonical = explicit_tier or bandit_tier or "low"
+    return canonical, explicit_tier
+
+
+def _reconcile_skill_decision(
+    decision: Optional[SkillRouteDecision],
+    upstream_model: str,
+) -> Optional[SkillRouteDecision]:
+    """Reconcile skill telemetry when a vLLM LoRA 404 fell back to the base model."""
+    if decision is None or not decision.applied_model_override:
+        return decision
+    if not upstream_model or upstream_model == decision.applied_model_override:
+        return decision
+    reconciled = copy.deepcopy(decision)
+    reconciled.applied_model_override = ""
+    reconciled.lora_fallback = True
+    if not reconciled.applied_system_prompt:
+        reconciled.matched = False
+        reconciled.reason = "lora_not_loaded_fallback"
+        reconciled.xhigh_isolated = bool(reconciled.bypassed_skill_ids)
+    return reconciled
 
 
 def _apply_reasoning_effort(
@@ -1072,6 +1129,8 @@ class ModelBankServer:
             web_gateway=self.web_gateway,
         )
         self.runtime_manager = ManagedRuntimeManager()
+        self.skills_hub = SkillCartridgeHub(config.data_dir)
+        self._skills_lock: Optional[asyncio.Lock] = None
         self._managed_node_id: Optional[str] = None
         self._managed_watch_task: Optional[asyncio.Task] = None
         self._managed_lifecycle_lock: Optional[asyncio.Lock] = None
@@ -1111,6 +1170,22 @@ class ModelBankServer:
         if self._managed_lifecycle_lock is None:
             self._managed_lifecycle_lock = asyncio.Lock()
         return self._managed_lifecycle_lock
+
+    def _get_skills_lock(self) -> asyncio.Lock:
+        if self._skills_lock is None:
+            self._skills_lock = asyncio.Lock()
+        return self._skills_lock
+
+    def _active_backend_type(self) -> str:
+        fallback_bt = ""
+        for node in self.backend_pool._nodes.values():
+            if not node.enabled or node.draining:
+                continue
+            if not fallback_bt:
+                fallback_bt = node.backend_type
+            if node.effective_circuit_state(self.config.backend_cb_recovery_timeout_s) != "OPEN":
+                return node.backend_type
+        return fallback_bt or self.config.backend_type
 
     def _track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._bg_tasks.add(task)
@@ -1329,9 +1404,26 @@ class ModelBankServer:
         self, payload: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], str, str, bool]:
         self.backend_invocations += 1
-        requested_model = str(payload.get("model") or self.config.backend_model or "")
+        skill_model_override = str(payload.get("_modelbank_skill_model_override") or "").strip()
+        skill_llamacpp_lora = payload.get("_modelbank_skill_llamacpp_lora")
+        clean_base_payload = {
+            k: v
+            for k, v in payload.items()
+            if k not in (
+                "_modelbank_skill_model_override",
+                "_modelbank_skill_llamacpp_lora",
+                "_modelbank_skill_decision",
+            )
+        }
+        requested_model = str(clean_base_payload.get("model") or self.config.backend_model or "")
         if self._custom_backend_caller is not None:
-            return await self._custom_backend_caller(payload), "custom", requested_model, False
+            cb_bt = str(self.config.backend_type or "custom").strip().lower()
+            if skill_llamacpp_lora is not None and cb_bt in ("llama.cpp", "llamacpp"):
+                clean_base_payload["lora"] = skill_llamacpp_lora
+            if skill_model_override and cb_bt in ("vllm", "custom"):
+                clean_base_payload["model"] = skill_model_override
+                return await self._custom_backend_caller(clean_base_payload), "custom", skill_model_override, True
+            return await self._custom_backend_caller(clean_base_payload), "custom", requested_model, False
 
         tried: Set[str] = set()
         last_exc: Optional[Exception] = None
@@ -1349,10 +1441,18 @@ class ModelBankServer:
             if node is None:
                 break
 
-            resolved_model, overridden = node.resolve_model_for_request(requested_model)
-            req_payload = dict(payload)
+            using_skill_override = bool(skill_model_override and node.backend_type in ("vllm", "custom"))
+            if using_skill_override:
+                resolved_model, overridden = skill_model_override, True
+            else:
+                resolved_model, overridden = node.resolve_model_for_request(requested_model)
+            req_payload = dict(clean_base_payload)
             if resolved_model:
                 req_payload["model"] = resolved_model
+            if skill_llamacpp_lora is not None and node.backend_type in ("llama.cpp", "llamacpp"):
+                req_payload["lora"] = skill_llamacpp_lora
+            else:
+                req_payload.pop("lora", None)
 
             url = f"{node.base_url}/v1/chat/completions"
             headers: Dict[str, str] = {}
@@ -1372,7 +1472,11 @@ class ModelBankServer:
                 )
                 if status == 404:
                     err_msg = _sanitize_upstream_error(data, status)
-                    if _MODEL_NOT_FOUND_RE.search(err_msg) or not node.discovered_models:
+                    if (
+                        _MODEL_NOT_FOUND_RE.search(err_msg)
+                        or not node.discovered_models
+                        or using_skill_override
+                    ):
                         await self._probe_node_models(node, force=True)
                         retry_model, retry_overridden = node.resolve_model_for_request(
                             requested_model
@@ -1435,7 +1539,18 @@ class ModelBankServer:
         Caller owns releasing the returned BackendNode slot AND closing the _SSEStreamResponse.
         """
         self.backend_invocations += 1
-        requested_model = str(payload.get("model") or self.config.backend_model or "")
+        skill_model_override = str(payload.get("_modelbank_skill_model_override") or "").strip()
+        skill_llamacpp_lora = payload.get("_modelbank_skill_llamacpp_lora")
+        clean_base_payload = {
+            k: v
+            for k, v in payload.items()
+            if k not in (
+                "_modelbank_skill_model_override",
+                "_modelbank_skill_llamacpp_lora",
+                "_modelbank_skill_decision",
+            )
+        }
+        requested_model = str(clean_base_payload.get("model") or self.config.backend_model or "")
         tried: Set[str] = set()
         last_exc: Optional[Exception] = None
         max_attempts = max(
@@ -1451,11 +1566,19 @@ class ModelBankServer:
             if node is None:
                 break
 
-            resolved_model, overridden = node.resolve_model_for_request(requested_model)
-            req_payload = dict(payload)
+            using_skill_override = bool(skill_model_override and node.backend_type in ("vllm", "custom"))
+            if using_skill_override:
+                resolved_model, overridden = skill_model_override, True
+            else:
+                resolved_model, overridden = node.resolve_model_for_request(requested_model)
+            req_payload = dict(clean_base_payload)
             if resolved_model:
                 req_payload["model"] = resolved_model
             req_payload["stream"] = True
+            if skill_llamacpp_lora is not None and node.backend_type in ("llama.cpp", "llamacpp"):
+                req_payload["lora"] = skill_llamacpp_lora
+            else:
+                req_payload.pop("lora", None)
 
             url = f"{node.base_url}/v1/chat/completions"
             headers: Dict[str, str] = {}
@@ -1475,7 +1598,11 @@ class ModelBankServer:
                 )
                 if sse_resp.status_code == 404:
                     err_msg = _sanitize_upstream_error(sse_resp.json_body, 404)
-                    if _MODEL_NOT_FOUND_RE.search(err_msg) or not node.discovered_models:
+                    if (
+                        _MODEL_NOT_FOUND_RE.search(err_msg)
+                        or not node.discovered_models
+                        or using_skill_override
+                    ):
                         await self._probe_node_models(node, force=True)
                         retry_model, retry_overridden = node.resolve_model_for_request(
                             requested_model
@@ -1484,6 +1611,7 @@ class ModelBankServer:
                             await sse_resp.aclose()
                             req_payload = dict(req_payload)
                             req_payload["model"] = retry_model
+                            req_payload["stream"] = True
                             resolved_model = retry_model
                             overridden = retry_overridden
                             sse_resp = await async_http_post_sse(
@@ -1548,6 +1676,7 @@ class ModelBankServer:
             for e in experiences
         ]
         block = (
+            "Use the verified local knowledge facts below as authoritative ground truth when relevant to the user's question.\n"
             f'<verified_experience_memory count="{len(experiences)}" kb_version="{kb_version}">\n'
             + "\n".join(lines)
             + "\n</verified_experience_memory>"
@@ -1579,6 +1708,7 @@ class ModelBankServer:
         tool_guard_header: str = "clean",
         force_offline: bool = False,
         upstream_model: str = "",
+        skill_decision: Optional[SkillRouteDecision] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         mode = self.config.notification_mode
         search_used = len(web_results) > 0 and mode != "offline_only" and not force_offline
@@ -1676,6 +1806,11 @@ class ModelBankServer:
                 "flagged_destructive": [],
                 "safe": True,
             },
+            "skill_cartridge": (
+                skill_decision.to_meta()
+                if skill_decision is not None
+                else {"active": False, "skill_id": "", "reason": "none", "xhigh_isolated": False}
+            ),
         }
 
         if mode == "hybrid_badge" and web_results:
@@ -1692,6 +1827,8 @@ class ModelBankServer:
                     if "_[ModelBank |" not in msg["content"]:
                         msg["content"] = msg["content"] + badge
 
+        skill_hdr = skill_decision.header_value() if skill_decision is not None else "none"
+
         headers = {
             "X-ModelBank-Mode": mode,
             "X-ModelBank-Search-Used": "true" if search_used else "false",
@@ -1705,6 +1842,7 @@ class ModelBankServer:
             "X-ModelBank-Backend-Node": backend_node,
             "X-ModelBank-Collaboration": collab_hdr,
             "X-ModelBank-Tool-Guard": tool_guard_header,
+            "X-ModelBank-Skill-Cartridge": skill_hdr,
         }
         if upstream_model:
             headers["X-ModelBank-Upstream-Model"] = upstream_model
@@ -1739,6 +1877,7 @@ class ModelBankServer:
         req_offline: bool = False,
         use_kb: bool = True,
         allow_prefetch: bool = True,
+        skill_decision: Optional[SkillRouteDecision] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         t0 = time.perf_counter()
         messages = req_body.get("messages") or []
@@ -1756,6 +1895,10 @@ class ModelBankServer:
         working_messages = self._inject_experience_memory(
             messages, experiences, kb_version
         )
+        if skill_decision is not None and skill_decision.applied_system_prompt:
+            working_messages = inject_skill_system_prompt(
+                working_messages, skill_decision.applied_system_prompt
+            )
 
         backend_payload = {
             k: v
@@ -1767,6 +1910,10 @@ class ModelBankServer:
                 "modelbank_options",
                 "collaboration_mode",
                 "web_search",
+                "lora",
+                "_modelbank_skill_model_override",
+                "_modelbank_skill_llamacpp_lora",
+                "_modelbank_skill_decision",
             )
         }
         backend_payload["stream"] = False
@@ -1774,12 +1921,19 @@ class ModelBankServer:
             req_body.get("model") or self.config.backend_model
         )
         backend_payload["messages"] = working_messages
+        if skill_decision is not None:
+            vllm_override = skill_decision.vllm_model_override_for_node()
+            if vllm_override:
+                backend_payload["_modelbank_skill_model_override"] = vllm_override
+            llamacpp_lora = skill_decision.llamacpp_lora_for_node()
+            if llamacpp_lora is not None:
+                backend_payload["_modelbank_skill_llamacpp_lora"] = llamacpp_lora
 
         # Resolve 4-tier reasoning_effort into chat_template_kwargs without invalid top-level values
-        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
+        _, resolved_explicit_effort = _resolve_effective_effort_tier(req_body, effort)
         _apply_reasoning_effort(
             backend_payload=backend_payload,
-            explicit_effort=explicit_effort,
+            explicit_effort=resolved_explicit_effort,
             bandit_effort=effort,
             backend_type=self.config.backend_type,
         )
@@ -1870,6 +2024,10 @@ class ModelBankServer:
                 },
             )
 
+        eff_skill_decision = _reconcile_skill_decision(skill_decision, upstream_model)
+        if eff_skill_decision is not None:
+            self.skills_hub.record_decision(eff_skill_decision)
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         final_obj, resp_headers = self._apply_notification_mode(
             response_obj=resp_obj,
@@ -1883,6 +2041,7 @@ class ModelBankServer:
             tool_guard_header=tool_guard_hdr,
             force_offline=force_offline,
             upstream_model=upstream_model,
+            skill_decision=eff_skill_decision,
         )
 
         self.bandit.record_outcome(
@@ -1941,13 +2100,28 @@ class ModelBankServer:
             user_prompt, offline_only=req_offline
         )
         raw_ctk = req_body.get("chat_template_kwargs")
-        ctk_effort = raw_ctk.get("reasoning_effort") if isinstance(raw_ctk, dict) else None
-        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort") or ctk_effort
+        effective_effort, explicit_effort = _resolve_effective_effort_tier(req_body, arm.effort)
         effort = str(explicit_effort or arm.effort)
         collab_mode = self.collaborator.resolve_mode(req_body)
         cache_effort = f"{explicit_effort or 'auto'}|collab={collab_mode}"
         kb_top_k = max(self.config.kb_top_k, arm.kb_top_k) if (self.config.kb_top_k > 0 and use_kb) else 0
         kb_version = self.store.get_kb_version()
+        active_bt = self._active_backend_type()
+        task_profile = classify_task_profile(messages or user_prompt)
+        skill_decision = self.skills_hub.route(
+            prompt=user_prompt,
+            effort=effective_effort,
+            context_bucket=context_bucket,
+            task_profile=task_profile,
+            backend_type=active_bt,
+            requested_skills=opts.get("skills", "auto"),
+            record_stats=False,
+        )
+        skill_prompt_hash = (
+            hashlib.sha256(skill_decision.applied_system_prompt.encode("utf-8")).hexdigest()[:16]
+            if skill_decision.applied_system_prompt
+            else ""
+        )
         iso_fields = {
             "tools": req_body.get("tools"),
             "tool_choice": req_body.get("tool_choice"),
@@ -1959,6 +2133,11 @@ class ModelBankServer:
             "max_completion_tokens": req_body.get("max_completion_tokens"),
             "offline": req_offline,
             "use_kb": use_kb,
+            "backend_type": active_bt,
+            "skills_ver": skill_decision.registry_version,
+            "skill_route": skill_decision.to_meta(),
+            "skill_lora": skill_decision.llamacpp_lora_for_node(),
+            "skill_prompt_hash": skill_prompt_hash,
         }
         extra_salt = hashlib.sha256(
             json.dumps(iso_fields, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -1984,6 +2163,7 @@ class ModelBankServer:
             "effort": effort,
             "kb_top_k": kb_top_k,
             "kb_version": kb_version,
+            "skill_decision": skill_decision,
             "cache_key": cache_key,
             "cache_eligible": cache_eligible,
         }
@@ -2050,6 +2230,7 @@ class ModelBankServer:
         req_offline = ctx["req_offline"]
         use_kb = ctx["use_kb"]
         allow_prefetch = ctx["allow_prefetch"]
+        skill_decision = ctx["skill_decision"]
 
         # 1) Tier-0 RAMDisk -> Tier-1 NVMe Disk Response Cache Lookup
         if cache_eligible:
@@ -2088,6 +2269,7 @@ class ModelBankServer:
                     req_offline=req_offline,
                     use_kb=use_kb,
                     allow_prefetch=allow_prefetch,
+                    skill_decision=skill_decision,
                 )
                 if not leader_fut.done():
                     leader_fut.set_result((body, hdrs))
@@ -2117,6 +2299,7 @@ class ModelBankServer:
             req_offline=req_offline,
             use_kb=use_kb,
             allow_prefetch=allow_prefetch,
+            skill_decision=skill_decision,
         )
         return 200, hdrs, body
 
@@ -2487,6 +2670,7 @@ class ModelBankServer:
             "prefetcher": self.prefetcher.get_metrics(),
             "omni_experts": self.omni_experts.list_experts(),
             "collaborator": self.collaborator.get_metrics(),
+            "skills": self.skills_hub.get_summary(),
             "bandit_rankings": self.bandit.get_rankings(),
         }
 
@@ -2740,6 +2924,7 @@ class ModelBankServer:
         use_kb = ctx["use_kb"]
         allow_prefetch = ctx["allow_prefetch"]
         collab_mode = ctx["collab_mode"]
+        skill_decision = ctx["skill_decision"]
 
         # 1) Tier-0/Tier-1 cache hit -> instant SSE emission (<1 ms)
         if cache_eligible:
@@ -2774,6 +2959,7 @@ class ModelBankServer:
                     "X-ModelBank-Mode": self.config.notification_mode,
                     "X-ModelBank-Streaming": "keepalive_buffered",
                     "X-ModelBank-Collaboration": f"pending:{profile}",
+                    "X-ModelBank-Skill-Cartridge": skill_decision.header_value() if skill_decision is not None else "none",
                 },
             )
             sse_lock = asyncio.Lock()
@@ -2843,6 +3029,10 @@ class ModelBankServer:
             else []
         )
         working_messages = self._inject_experience_memory(messages, experiences, kb_version)
+        if skill_decision is not None and skill_decision.applied_system_prompt:
+            working_messages = inject_skill_system_prompt(
+                working_messages, skill_decision.applied_system_prompt
+            )
 
         backend_payload = {
             k: v
@@ -2854,15 +3044,26 @@ class ModelBankServer:
                 "modelbank_options",
                 "collaboration_mode",
                 "web_search",
+                "lora",
+                "_modelbank_skill_model_override",
+                "_modelbank_skill_llamacpp_lora",
+                "_modelbank_skill_decision",
             )
         }
         backend_payload["stream"] = True
         backend_payload["model"] = ctx["model_name"]
         backend_payload["messages"] = working_messages
-        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
+        if skill_decision is not None:
+            vllm_override = skill_decision.vllm_model_override_for_node()
+            if vllm_override:
+                backend_payload["_modelbank_skill_model_override"] = vllm_override
+            llamacpp_lora = skill_decision.llamacpp_lora_for_node()
+            if llamacpp_lora is not None:
+                backend_payload["_modelbank_skill_llamacpp_lora"] = llamacpp_lora
+        _, resolved_explicit_effort = _resolve_effective_effort_tier(req_body, effort)
         _apply_reasoning_effort(
             backend_payload=backend_payload,
-            explicit_effort=explicit_effort,
+            explicit_effort=resolved_explicit_effort,
             bandit_effort=effort,
             backend_type=self.config.backend_type,
         )
@@ -2935,6 +3136,7 @@ class ModelBankServer:
                     return await _emit_midstream_error(exc)
                 served_node = node.node_id
                 upstream_model = resolved_model
+                eff_skill_decision = _reconcile_skill_decision(skill_decision, upstream_model)
                 node_released = False
                 try:
                     if not sse_resp.is_sse:
@@ -2954,6 +3156,9 @@ class ModelBankServer:
                                 "X-ModelBank-Collaboration": collab_report.header_value(),
                                 "X-ModelBank-Cache-Hit": "miss",
                                 "X-ModelBank-Circuit-State": self.web_gateway.circuit_state,
+                                "X-ModelBank-Skill-Cartridge": (
+                                    eff_skill_decision.header_value() if eff_skill_decision is not None else "none"
+                                ),
                             }
                             if upstream_model:
                                 init_hdrs["X-ModelBank-Upstream-Model"] = upstream_model
@@ -3219,6 +3424,10 @@ class ModelBankServer:
                 },
             )
 
+        eff_skill_decision = _reconcile_skill_decision(skill_decision, upstream_model)
+        if eff_skill_decision is not None:
+            self.skills_hub.record_decision(eff_skill_decision)
+
         collab_report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         final_obj, resp_headers = self._apply_notification_mode(
             response_obj=final_resp_obj,
@@ -3232,6 +3441,7 @@ class ModelBankServer:
             tool_guard_header=tool_guard_hdr,
             force_offline=force_offline,
             upstream_model=upstream_model,
+            skill_decision=eff_skill_decision,
         )
 
         self.bandit.record_outcome(
@@ -3576,9 +3786,14 @@ class ModelBankServer:
                     req_origin = (headers.get("origin") or "").strip()
                     if req_origin and "Access-Control-Allow-Origin" not in cors_hdrs:
                         # Always block cross-origin mutating requests when no admin key is set (drive-by localhost CSRF),
-                        # and always block cross-origin requests to /v1/modelbank/runtime/* once auth passes (unauth -> 401).
+                        # and always block cross-origin requests to /v1/modelbank/{runtime,skills}/* once auth passes (unauth -> 401).
                         if (not self.config.admin_api_key) or (
-                            path.startswith("/v1/modelbank/runtime/") and self._check_admin_auth(headers)
+                            (
+                                path.startswith("/v1/modelbank/runtime/")
+                                or path == "/v1/modelbank/skills"
+                                or path.startswith("/v1/modelbank/skills/")
+                            )
+                            and self._check_admin_auth(headers)
                         ):
                             await self._send_http_response(
                                 writer,
@@ -3891,6 +4106,180 @@ class ModelBankServer:
                 {
                     "status": "ok",
                     "collaborator": self.collaborator.get_metrics(),
+                },
+            )
+
+        if method == "GET" and path == "/v1/modelbank/skills":
+            redact_sensitive = bool(self.config.admin_api_key) and not self._check_admin_auth(hdrs)
+            data = await asyncio.to_thread(
+                self.skills_hub.list_cartridges, redact_sensitive=redact_sensitive
+            )
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", **data},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/skills/install":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            replace_flag = body.get("replace", True)
+            if not isinstance(replace_flag, bool):
+                return 400, {}, {"error": {"message": "'replace' must be a boolean"}}
+            async with self._get_skills_lock():
+                cart = await asyncio.to_thread(
+                    self.skills_hub.install, body, replace=replace_flag, allow_external_manifest=False
+                )
+                await asyncio.to_thread(
+                    self.store.log_audit,
+                    "skill_cartridge_installed",
+                    {
+                        "skill_id": cart.skill_id,
+                        "adapter_format": cart.adapter_format,
+                        "isolates_xhigh": cart.isolates_xhigh,
+                    },
+                )
+                listed = await asyncio.to_thread(self.skills_hub.list_cartridges)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "cartridge": cart.to_dict(),
+                    "skills": listed,
+                },
+            )
+
+        if method == "POST" and path == "/v1/modelbank/skills/toggle":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_sid = body.get("skill_id")
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                return 400, {}, {"error": {"message": "'skill_id' must be a non-empty string"}}
+            sid = raw_sid.strip()
+            async with self._get_skills_lock():
+                try:
+                    cart = await asyncio.to_thread(
+                        self.skills_hub.toggle,
+                        sid,
+                        enabled=body.get("enabled"),
+                        scale=body.get("scale"),
+                        allowed_efforts=body.get("allowed_efforts"),
+                        priority=body.get("priority"),
+                    )
+                except KeyError as exc:
+                    return 404, {}, {"error": {"message": str(exc)}}
+                await asyncio.to_thread(
+                    self.store.log_audit,
+                    "skill_cartridge_toggled",
+                    {"skill_id": cart.skill_id, "enabled": cart.enabled, "scale": cart.scale},
+                )
+                listed = await asyncio.to_thread(self.skills_hub.list_cartridges)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "cartridge": cart.to_dict(),
+                    "skills": listed,
+                },
+            )
+
+        if method == "POST" and path == "/v1/modelbank/skills/remove":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_sid = body.get("skill_id")
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                return 400, {}, {"error": {"message": "'skill_id' must be a non-empty string"}}
+            sid = raw_sid.strip()
+            async with self._get_skills_lock():
+                removed = await asyncio.to_thread(self.skills_hub.remove, sid)
+                if not removed:
+                    return 404, {}, {"error": {"message": f"Skill cartridge not found: {sid}"}}
+                await asyncio.to_thread(self.store.log_audit, "skill_cartridge_removed", {"skill_id": sid})
+                listed = await asyncio.to_thread(self.skills_hub.list_cartridges)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "removed": sid, "skills": listed},
+            )
+
+        if method == "DELETE" and path.startswith("/v1/modelbank/skills/"):
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            sid = urllib.parse.unquote(path[len("/v1/modelbank/skills/") :]).strip("/")
+            if not sid:
+                return 400, {}, {"error": {"message": "Missing skill_id in URL path"}}
+            async with self._get_skills_lock():
+                removed = await asyncio.to_thread(self.skills_hub.remove, sid)
+                if not removed:
+                    return 404, {}, {"error": {"message": f"Skill cartridge not found: {sid}"}}
+                await asyncio.to_thread(self.store.log_audit, "skill_cartridge_removed", {"skill_id": sid})
+                listed = await asyncio.to_thread(self.skills_hub.list_cartridges)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "removed": sid, "skills": listed},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/skills/route-preview":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_prompt = body.get("prompt", "")
+            if raw_prompt is not None and not isinstance(raw_prompt, str):
+                return 400, {}, {"error": {"message": "'prompt' must be a string"}}
+            prompt_s = (raw_prompt or "")[:8192]
+            raw_bucket = body.get("context_bucket")
+            if raw_bucket is not None and not isinstance(raw_bucket, str):
+                return 400, {}, {"error": {"message": "'context_bucket' must be a string"}}
+            raw_bt = body.get("backend_type")
+            if raw_bt is not None and not isinstance(raw_bt, str):
+                return 400, {}, {"error": {"message": "'backend_type' must be a string"}}
+            eff_s, _ = _resolve_effective_effort_tier(body, "low")
+            bt_s = (raw_bt or "").strip() or self._active_backend_type()
+
+            def _preview_sync() -> SkillRouteDecision:
+                bucket_s = (raw_bucket or "").strip() or self.bandit.classify_context(prompt_s)
+                prof_s = classify_task_profile(prompt_s)
+                return self.skills_hub.route(
+                    prompt=prompt_s,
+                    effort=eff_s,
+                    context_bucket=bucket_s,
+                    task_profile=prof_s,
+                    backend_type=bt_s,
+                    requested_skills=body.get("skills", "auto"),
+                    record_stats=False,
+                )
+
+            decision = await asyncio.to_thread(_preview_sync)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "decision": decision.to_meta(),
+                    "applied_llamacpp_lora": decision.applied_llamacpp_lora,
+                    "has_system_prompt": bool(decision.applied_system_prompt),
                 },
             )
 

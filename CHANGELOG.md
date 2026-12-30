@@ -2,6 +2,20 @@
 
 All notable changes to **ModelBank** (`ModelBank Engine` + `ModelBank Studio`) are documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Added
+- **Pluggable Hot-Swappable Skill Cartridge Hub (`modelbank/skills.py`, `modelbank/server.py`, `modelbank/cli.py`, `modelbank/ui.py`)**: Expand capabilities on demand without retraining or re-merging base weights! Supports **vLLM dynamic LoRA routing** (`vllm_lora` with crash-proof 404 base-model fallback & reconciled telemetry), **llama.cpp per-request LoRA scaling** (`gguf_lora` with automatic `scale=0.0` zero-out on isolated/unmatched/disabled turns), **PEFT adapters** (`peft_dir`), and **universal prompt-harness cartridges** (`harness`) across any backend.
+- **Effort-Tier Isolation (`xhigh` Zero-Interference Guard)**: Specialist short/medium-CoT skill cartridges default to `allowed_efforts=["off", "low", "high"]` and are mathematically blocked during `effort="xhigh"` Olympiad math & competitive programming turns (including per-cartridge `xhigh_bypassed` live telemetry, Stage 2 independent `MultiExpertCollaborator` Critic base-model isolation, and heterogeneous `vLLM` + `llama.cpp` per-node wire isolation).
+- **Skill Cartridge Control-Plane API, CLI & Studio UI**:
+  - REST endpoints: `GET /v1/modelbank/skills`, `POST /v1/modelbank/skills/{install,toggle,remove,route-preview}`, `DELETE /v1/modelbank/skills/<id>` (admin-key protected, localhost anti-CSRF `Origin` 403 / `Content-Type` 415 enforced, bounded `O_NOFOLLOW`/`O_NONBLOCK` manifest reads confined to `<data_dir>/skills/`, strict `NaN`/`Inf`/`OverflowError`/UNC/symlink validation, atomic `0o600` persistence).
+  - CLI subcommands: `modelbank skills {list,install,toggle,remove,preview}` (Windows `cp1252`-safe UTF-8 output, `--manifest` overrides, auto-bucket preview).
+  - Studio UI: Hot-swap Skill Cartridges panel in **Models & Hardware** with live `ON/OFF` switches, `xhigh 隔离保护` / `xhigh-Isolated` badges, inline `+ Plug In` form (including `gguf_lora` slot ID), render-signature polling dedup, and per-message active skill badges.
+- **Dual Independent Cross-Audit (`0 rejects`) & 4 New Regression Suites (`test_66`..`test_69`, 69/69 PASS)**: Covers effort-tier isolation parity, forged client override/`lora` stripping, wildcard+keyword gating, heterogeneous pool wire isolation, Critic base-model isolation, vLLM 404 reconciled fallback, cache key invalidation, and Windows UTF-8 CLI safety.
+
+### Improved
+- **Knowledge Capsule Grounding (`modelbank/server.py`)**: Added an explicit authoritative grounding instruction line in `_inject_experience_memory()` so stock/base weights reliably cite retrieved Knowledge Capsule entries.
+
 ## [1.0.4] - 2026-12-31
 
 ### Added
