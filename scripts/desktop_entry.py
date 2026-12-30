@@ -26,7 +26,7 @@ def _entry() -> int:
     if args and args[0] in ("--version", "-V"):
         return cli_main(["version"])
     if args and args[0] in (
-        "--help", "-h", "version", "doctor", "run", "serve", "capsule-export", "capsule-import", "desktop"
+        "--help", "-h", "version", "doctor", "run", "serve", "skills", "capsule-export", "capsule-import", "desktop"
     ):
         return cli_main(args)
     return desktop_main(args)
