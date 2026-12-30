@@ -694,6 +694,7 @@ class SpeculativePrefetcher:
         self._max_inflight = max(1, int(max_inflight))
         self._sem: Optional[asyncio.Semaphore] = None
         self._recent_keys: Dict[str, float] = {}
+        self._bg_tasks: set = set()
         self.prefetches_scheduled: int = 0
         self.prefetches_completed: int = 0
         self.prefetches_skipped_load: int = 0
@@ -764,7 +765,10 @@ class SpeculativePrefetcher:
                 continue
             self._recent_keys[key] = now
             self.prefetches_scheduled += 1
-            tasks.append(asyncio.create_task(self._run_prefetch(q)))
+            task = asyncio.create_task(self._run_prefetch(q))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            tasks.append(task)
         return tasks
 
     def get_metrics(self) -> Dict[str, Any]:

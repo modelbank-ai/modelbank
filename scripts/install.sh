@@ -29,7 +29,7 @@ case "${OS}" in
   Darwin) PLATFORM="macos" ;;
   Linux)  PLATFORM="linux" ;;
   *)
-    log "Unsupported OS '${OS}'. Try: pip install --no-deps https://github.com/${REPO}/releases/latest"
+    log "Unsupported OS '${OS}'. Download the universal wheel from: https://github.com/${REPO}/releases/latest"
     exit 1
     ;;
 esac
@@ -46,7 +46,10 @@ esac
 if [ "${REQUESTED_TAG}" = "latest" ]; then
   TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')"
 else
-  TAG="${REQUESTED_TAG}"
+  case "${REQUESTED_TAG}" in
+    v*) TAG="${REQUESTED_TAG}" ;;
+    *)  TAG="v${REQUESTED_TAG}" ;;
+  esac
 fi
 
 if [ -z "${TAG}" ]; then
@@ -65,8 +68,7 @@ if [ "${PLATFORM}" = "macos" ] && [ "${ARCH_NORM}" = "arm64" ]; then
   URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
   log "Downloading ${ASSET}..."
   if curl -fsSL "${URL}" -o "${TMP_DIR}/${ASSET}"; then
-    need_cmd unzip
-    unzip -q "${TMP_DIR}/${ASSET}" -d "${TMP_DIR}"
+    /usr/bin/ditto -x -k "${TMP_DIR}/${ASSET}" "${TMP_DIR}"
     DEST_APP="/Applications/ModelBank.app"
     if [ ! -w "/Applications" ]; then
       DEST_APP="${HOME}/Applications/ModelBank.app"
@@ -74,8 +76,12 @@ if [ "${PLATFORM}" = "macos" ] && [ "${ARCH_NORM}" = "arm64" ]; then
     fi
     rm -rf "${DEST_APP}"
     mv "${TMP_DIR}/ModelBank.app" "${DEST_APP}"
-    ln -sf "${DEST_APP}/Contents/MacOS/ModelBank" "${INSTALL_DIR}/modelbank"
-    log "Installed ${DEST_APP} and linked ${INSTALL_DIR}/modelbank"
+    cat > "${INSTALL_DIR}/modelbank" <<EOF
+#!/usr/bin/env bash
+MODELBANK_CLI_MODE=1 exec "${DEST_APP}/Contents/MacOS/ModelBank" "\$@"
+EOF
+    chmod 0755 "${INSTALL_DIR}/modelbank"
+    log "Installed ${DEST_APP} and CLI wrapper ${INSTALL_DIR}/modelbank"
     log "Launch with: open -a ModelBank   (or: modelbank doctor)"
     exit 0
   fi
@@ -97,12 +103,21 @@ if [ "${PLATFORM}" = "linux" ] && [ "${ARCH_NORM}" = "x64" ]; then
   fi
 fi
 
-# Fallback: universal zero-dependency Python wheel
+# Fallback: universal zero-dependency Python wheel (zero-pip PEP 668 safe)
 WHEEL="modelbank-${VER}-py3-none-any.whl"
 WHEEL_URL="https://github.com/${REPO}/releases/download/${TAG}/${WHEEL}"
-log "Falling back to universal wheel ${WHEEL}..."
+log "Falling back to universal wheel ${WHEEL} (zero-pip PEP 668 safe)..."
 need_cmd python3
 curl -fsSL "${WHEEL_URL}" -o "${TMP_DIR}/${WHEEL}"
-python3 -m pip install --upgrade --no-deps "${TMP_DIR}/${WHEEL}"
-log "Installed ModelBank ${TAG} via pip."
+SITE_DIR="${HOME}/.local/share/modelbank/site-packages"
+rm -rf "${SITE_DIR}"
+mkdir -p "${SITE_DIR}" "${INSTALL_DIR}"
+python3 -m zipfile -e "${TMP_DIR}/${WHEEL}" "${SITE_DIR}"
+cat > "${INSTALL_DIR}/modelbank" <<EOF
+#!/usr/bin/env bash
+export PYTHONPATH="${SITE_DIR}\${PYTHONPATH:+:\${PYTHONPATH}}"
+exec python3 -m modelbank.cli "\$@"
+EOF
+chmod 0755 "${INSTALL_DIR}/modelbank"
+log "Installed ModelBank ${TAG} into ${SITE_DIR} (wrapper: ${INSTALL_DIR}/modelbank)"
 log "Run: modelbank doctor   or   modelbank desktop"

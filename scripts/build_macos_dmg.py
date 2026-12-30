@@ -28,7 +28,7 @@ def _read_version() -> str:
     for line in init_file.read_text(encoding="utf-8").splitlines():
         if line.startswith("__version__"):
             return line.split("=", 1)[1].strip().strip('"').strip("'")
-    return "1.0.2"
+    return "1.0.3"
 
 
 def build_app_bundle(out_app: Path, version: str) -> Path:
@@ -102,7 +102,24 @@ if [ -z "${PYTHON_BIN}" ]; then
   exit 1
 fi
 
-exec "${PYTHON_BIN}" -m modelbank.desktop "$@" >>"${LOG_DIR}/desktop.log" 2>&1
+if [ "$(basename "$0")" = "modelbank" ]; then
+  exec "${PYTHON_BIN}" -m modelbank.cli "$@"
+fi
+
+case "${1:-}" in
+  --version|-V)
+    exec "${PYTHON_BIN}" -m modelbank.cli version
+    ;;
+  version|doctor|serve|capsule-export|capsule-import|desktop|--help|-h)
+    exec "${PYTHON_BIN}" -m modelbank.cli "$@"
+    ;;
+esac
+
+if [ ! -t 1 ]; then
+  exec "${PYTHON_BIN}" -m modelbank.desktop "$@" >>"${LOG_DIR}/desktop.log" 2>&1
+else
+  exec "${PYTHON_BIN}" -m modelbank.desktop "$@"
+fi
 """,
         encoding="utf-8",
     )

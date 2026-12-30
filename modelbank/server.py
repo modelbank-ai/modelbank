@@ -7,9 +7,11 @@ import asyncio
 import copy
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import re
+import socket
 import ssl
 import time
 import urllib.parse
@@ -21,6 +23,7 @@ from .collaborator import CollaborationReport, MultiExpertCollaborator
 from .config import (
     VALID_COLLABORATION_MODES,
     ModelBankConfig,
+    _check_ip_allowed,
     format_host_header,
     has_control_chars,
 )
@@ -37,7 +40,7 @@ from .tool_guard import _fenced_code_spans, _in_spans, normalize_and_guard_tool_
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 MAX_REQ_BYTES = 4 * 1024 * 1024
 MAX_RESP_BYTES = 16 * 1024 * 1024
@@ -249,21 +252,51 @@ async def _read_bounded_eof(
     return b"".join(buf)
 
 
+def _parse_finite_float(raw: Any, field_name: str, default: float = 0.0) -> float:
+    """Strictly parse a JSON scalar as a finite float; raise ValueError (HTTP 400) on bad types."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"'{field_name}' must be a finite number, not boolean")
+    try:
+        val = float(raw)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"'{field_name}' must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"'{field_name}' must be a finite number")
+    return val
+
+
+def _parse_int(raw: Any, field_name: str, default: int = 0) -> int:
+    """Strictly parse a JSON scalar as an integer; raise ValueError (HTTP 400) on bad types."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"'{field_name}' must be an integer, not boolean")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"'{field_name}' must be a finite integer")
+    try:
+        return int(raw)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"'{field_name}' must be an integer") from exc
+
+
 async def async_http_post_json(
     url: str,
     payload: Dict[str, Any],
     headers: Optional[Dict[str, str]] = None,
     timeout_s: float = 120.0,
     max_resp_bytes: int = MAX_RESP_BYTES,
+    allow_private: bool = True,
 ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client with CRLF, IPv6, and byte-cap safety."""
+    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client with DNS-rebinding pinning, CRLF, IPv6, and byte-cap safety."""
     if has_control_chars(url):
         raise ValueError("Outbound URL must not contain CR/LF or control characters")
     parsed = urllib.parse.urlparse(url)
     scheme = (parsed.scheme or "http").lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported outbound scheme: {scheme!r}")
-    host = parsed.hostname or "127.0.0.1"
+    host = (parsed.hostname or "127.0.0.1").strip()
     port = parsed.port or (443 if scheme == "https" else 80)
     path = parsed.path or "/"
     if parsed.query:
@@ -293,8 +326,61 @@ async def async_http_post_json(
     raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
 
     async def _exchange() -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        # Resolve DNS once, validate EVERY returned IP against SSRF/IPv6-transition rules, and pin connect target
+        loop = asyncio.get_running_loop()
+        connect_candidates: List[str] = []
+        is_literal_ip = False
+        try:
+            lit_ip = ipaddress.ip_address(host.rstrip("."))
+            is_literal_ip = True
+            _check_ip_allowed(lit_ip, allow_private=allow_private)
+            connect_candidates.append(str(lit_ip))
+        except ValueError as exc:
+            if "Outbound URL target IP" in str(exc):
+                raise
+
+        if not is_literal_ip:
+            clean_host = host.rstrip(".")
+            if not clean_host:
+                raise ValueError("Outbound hostname must be non-empty")
+            infos = await loop.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+            if not infos:
+                raise ValueError(f"Cannot resolve outbound hostname {clean_host!r}")
+            seen_ips: Set[str] = set()
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                ip_str = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(ip_str)
+                except ValueError:
+                    continue
+                _check_ip_allowed(resolved_ip, allow_private=allow_private)
+                canon = str(resolved_ip)
+                if canon not in seen_ips:
+                    seen_ips.add(canon)
+                    connect_candidates.append(canon)
+            if not connect_candidates:
+                raise ValueError(f"No valid IP addresses resolved for {clean_host!r}")
+
         ssl_ctx = ssl.create_default_context() if scheme == "https" else None
-        reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx, limit=MAX_HEADER_BYTES)
+        conn_kwargs: Dict[str, Any] = {"ssl": ssl_ctx, "limit": MAX_HEADER_BYTES}
+        if ssl_ctx is not None:
+            conn_kwargs["server_hostname"] = host
+
+        reader: Optional[asyncio.StreamReader] = None
+        writer: Optional[asyncio.StreamWriter] = None
+        last_conn_err: Optional[OSError] = None
+        for target_ip in connect_candidates:
+            try:
+                reader, writer = await asyncio.open_connection(target_ip, port, **conn_kwargs)
+                break
+            except OSError as exc:
+                last_conn_err = exc
+        if reader is None or writer is None:
+            raise last_conn_err or ConnectionError(f"Failed to connect to {host}:{port}")
+
         try:
             writer.write(raw_req)
             await writer.drain()
@@ -436,6 +522,8 @@ class ModelBankServer:
         self._server: Optional[asyncio.AbstractServer] = None
         self._llm_semaphore: Optional[asyncio.Semaphore] = None
         self._inflight: Dict[str, asyncio.Future] = {}
+        self._client_writers: Set[asyncio.StreamWriter] = set()
+        self._bg_tasks: Set[asyncio.Task] = set()
         self.bound_host: str = config.host
         self.bound_port: int = config.port
         self._started_at: float = time.monotonic()
@@ -453,6 +541,11 @@ class ModelBankServer:
         if self._llm_semaphore is None:
             self._llm_semaphore = asyncio.Semaphore(self.config.max_concurrent_llm)
         return self._llm_semaphore
+
+    def _track_task(self, task: asyncio.Task) -> asyncio.Task:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     async def start(self) -> Tuple[str, int]:
         self._started_at = time.monotonic()
@@ -483,13 +576,36 @@ class ModelBankServer:
             and self.config.auto_detect_network
             and self.config.notification_mode != "offline_only"
         ):
-            asyncio.create_task(self.web_gateway.probe_startup_connectivity())
+            self._track_task(asyncio.create_task(self.web_gateway.probe_startup_connectivity()))
         return self.bound_host, self.bound_port
 
     async def stop(self) -> None:
+        pending = list(self._bg_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        self._bg_tasks.clear()
+
+        for cw in list(self._client_writers):
+            try:
+                cw.close()
+            except Exception:
+                pass
+        self._client_writers.clear()
+
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
             self._server = None
         if self._owns_store:
             self.store.close()
@@ -538,6 +654,7 @@ class ModelBankServer:
                     payload=req_payload,
                     headers=headers,
                     timeout_s=self.config.backend_timeout_s,
+                    allow_private=self.config.allow_private_backends,
                 )
                 if status >= 500:
                     raise RuntimeError(f"Backend[{node.node_id}] HTTP {status}")
@@ -620,9 +737,10 @@ class ModelBankServer:
         collab_report: Optional[CollaborationReport] = None,
         tool_guard_meta: Optional[Dict[str, Any]] = None,
         tool_guard_header: str = "clean",
+        force_offline: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         mode = self.config.notification_mode
-        search_used = len(web_results) > 0 and mode != "offline_only"
+        search_used = len(web_results) > 0 and mode != "offline_only" and not force_offline
         cb_state = self.web_gateway.circuit_state
 
         if web_results:
@@ -775,10 +893,13 @@ class ModelBankServer:
         kb_version: int,
         cache_key: str,
         cache_eligible: bool,
+        req_offline: bool = False,
+        use_kb: bool = True,
+        allow_prefetch: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         t0 = time.perf_counter()
         messages = req_body.get("messages") or []
-        effective_kb_k = kb_top_k if self.config.kb_top_k > 0 else 0
+        effective_kb_k = kb_top_k if (self.config.kb_top_k > 0 and use_kb) else 0
         experiences = (
             self.store.search_experiences(
                 user_prompt,
@@ -796,18 +917,41 @@ class ModelBankServer:
         backend_payload = {
             k: v
             for k, v in req_body.items()
-            if k not in ("bypass_cache", "effort", "stream", "modelbank_options", "collaboration_mode")
+            if k not in (
+                "bypass_cache",
+                "effort",
+                "stream",
+                "modelbank_options",
+                "collaboration_mode",
+                "web_search",
+            )
         }
         backend_payload["stream"] = False
         backend_payload["model"] = str(
             req_body.get("model") or self.config.backend_model
         )
         backend_payload["messages"] = working_messages
-        backend_payload.setdefault("reasoning_effort", effort)
+
+        # Normalize outbound reasoning_effort for strict upstream vLLM/standard servers
+        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
+        if explicit_effort is not None and str(explicit_effort).strip() != "":
+            exp_str = str(explicit_effort).strip()
+            if exp_str.lower() == "off":
+                backend_payload.pop("reasoning_effort", None)
+            else:
+                backend_payload["reasoning_effort"] = exp_str
+        else:
+            eff_low = str(effort or "").strip().lower()
+            if eff_low == "off" or not eff_low:
+                backend_payload.pop("reasoning_effort", None)
+            elif eff_low == "xhigh":
+                backend_payload["reasoning_effort"] = "high"
+            else:
+                backend_payload["reasoning_effort"] = str(effort).strip()
 
         web_results: List[WebEvidenceResult] = []
         seen_turn_queries: Set[str] = set()
-        force_offline = self.config.notification_mode == "offline_only"
+        force_offline = bool(req_offline or (self.config.notification_mode == "offline_only"))
         llm_sem = self._get_llm_semaphore()
 
         resp_obj, served_node, collab_web, collab_report = await self.collaborator.run(
@@ -835,7 +979,7 @@ class ModelBankServer:
                 break
             seen_turn_queries.add(norm_sq)
 
-            # Execute web search OUTSIDE llm_semaphore to prevent head-of-line blocking
+            # Execute web search OUTSIDE llm_semaphore; skip live network fetch when force_offline
             web_res = await self.web_gateway.search(
                 search_query, force_offline=force_offline
             )
@@ -898,6 +1042,7 @@ class ModelBankServer:
             collab_report=collab_report,
             tool_guard_meta=tool_guard_meta,
             tool_guard_header=tool_guard_hdr,
+            force_offline=force_offline,
         )
 
         self.bandit.record_outcome(
@@ -918,17 +1063,19 @@ class ModelBankServer:
                 self.config.response_cache_ttl_s,
             )
 
-        wm = await asyncio.to_thread(self.store.check_resource_watermarks)
-        if not wm["ram_pressure_active"] and not wm["disk_growth_frozen"]:
-            ans_text = ""
-            ch0 = (final_obj.get("choices") or [{}])[0]
-            if isinstance(ch0, dict):
-                ans_text = str((ch0.get("message") or {}).get("content") or "")
-            self.prefetcher.maybe_schedule(
-                user_prompt=user_prompt,
-                assistant_answer=ans_text,
-                active_requests=self._active_requests,
-            )
+        if allow_prefetch and not force_offline:
+            wm = await asyncio.to_thread(self.store.check_resource_watermarks)
+            if not wm["ram_pressure_active"] and not wm["disk_growth_frozen"]:
+                ans_text = ""
+                ch0 = (final_obj.get("choices") or [{}])[0]
+                if isinstance(ch0, dict):
+                    ans_text = str((ch0.get("message") or {}).get("content") or "")
+                for p_task in self.prefetcher.maybe_schedule(
+                    user_prompt=user_prompt,
+                    assistant_answer=ans_text,
+                    active_requests=self._active_requests,
+                ):
+                    self._track_task(p_task)
 
         return final_obj, resp_headers
 
@@ -947,26 +1094,27 @@ class ModelBankServer:
         user_prompt = _extract_user_prompt(messages)
         canonical_prompt = _canonicalize_messages(messages)
         model_name = str(req_body.get("model") or self.config.backend_model)
-        temperature = float(req_body.get("temperature", 0.0) or 0.0)
-        if not math.isfinite(temperature):
-            return (
-                400,
-                {"X-ModelBank-Mode": self.config.notification_mode},
-                {"error": {"message": "'temperature' must be a finite number"}},
-            )
+        temperature = _parse_finite_float(req_body.get("temperature", 0.0), "temperature", default=0.0)
         bypass_cache = bool(req_body.get("bypass_cache", False))
-        offline_only = self.config.notification_mode == "offline_only"
+        opts = req_body.get("modelbank_options") if isinstance(req_body.get("modelbank_options"), dict) else {}
+        req_offline = (
+            (self.config.notification_mode == "offline_only")
+            or (req_body.get("web_search") is False)
+            or (opts.get("web_search") is False)
+            or bool(opts.get("offline_only"))
+        )
+        use_kb = opts.get("use_kb", True) is not False
+        allow_prefetch = (not req_offline) and (opts.get("prefetch") is not False)
 
         context_bucket, arm = self.bandit.select_arm(
-            user_prompt, offline_only=offline_only
+            user_prompt, offline_only=req_offline
         )
         explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
         effort = str(explicit_effort or arm.effort)
         collab_mode = self.collaborator.resolve_mode(req_body)
         cache_effort = f"{explicit_effort or 'auto'}|collab={collab_mode}"
-        kb_top_k = max(self.config.kb_top_k, arm.kb_top_k) if self.config.kb_top_k > 0 else 0
+        kb_top_k = max(self.config.kb_top_k, arm.kb_top_k) if (self.config.kb_top_k > 0 and use_kb) else 0
         kb_version = self.store.get_kb_version()
-        opts = req_body.get("modelbank_options") if isinstance(req_body.get("modelbank_options"), dict) else {}
         iso_fields = {
             "tools": req_body.get("tools"),
             "tool_choice": req_body.get("tool_choice"),
@@ -975,6 +1123,8 @@ class ModelBankServer:
             "block_destructive": opts.get("block_destructive"),
             "max_tokens": req_body.get("max_tokens"),
             "max_completion_tokens": req_body.get("max_completion_tokens"),
+            "offline": req_offline,
+            "use_kb": use_kb,
         }
         extra_salt = hashlib.sha256(
             json.dumps(iso_fields, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -1049,6 +1199,9 @@ class ModelBankServer:
                     kb_version=kb_version,
                     cache_key=cache_key,
                     cache_eligible=cache_eligible,
+                    req_offline=req_offline,
+                    use_kb=use_kb,
+                    allow_prefetch=allow_prefetch,
                 )
                 if not leader_fut.done():
                     leader_fut.set_result((body, hdrs))
@@ -1075,6 +1228,9 @@ class ModelBankServer:
             kb_version=kb_version,
             cache_key=cache_key,
             cache_eligible=cache_eligible,
+            req_offline=req_offline,
+            use_kb=use_kb,
+            allow_prefetch=allow_prefetch,
         )
         return 200, hdrs, body
 
@@ -1086,7 +1242,7 @@ class ModelBankServer:
     ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
         prompt = str(req_body.get("prompt") or "").strip()
         response = str(req_body.get("response") or "").strip()
-        rating = int(req_body.get("rating", 0))
+        rating = _parse_int(req_body.get("rating", 0), "rating", default=0)
         correction = str(req_body.get("correction") or "").strip()
         domain = str(req_body.get("domain") or "general").strip()
         context_bucket = str(
@@ -1094,8 +1250,8 @@ class ModelBankServer:
             or self.bandit.classify_context(prompt)
         )
         arm_id = str(req_body.get("arm_id") or "balanced_kb")
-        latency_ms = float(req_body.get("latency_ms", 0.0) or 0.0)
-        if not math.isfinite(latency_ms) or latency_ms < 0.0:
+        latency_ms = _parse_finite_float(req_body.get("latency_ms", 0.0), "latency_ms", default=0.0)
+        if latency_ms < 0.0:
             return 400, {}, {"error": {"message": "'latency_ms' must be a finite non-negative number"}}
         effort = str(req_body.get("effort") or "high")
 
@@ -1254,13 +1410,7 @@ class ModelBankServer:
                     {},
                     {"error": {"message": "Each KB item must include 'content'"}},
                 )
-            conf_f = float(item.get("confidence", 0.95))
-            if not math.isfinite(conf_f):
-                return (
-                    400,
-                    {},
-                    {"error": {"message": "KB item 'confidence' must be finite"}},
-                )
+            conf_f = _parse_finite_float(item.get("confidence", 0.95), "confidence", default=0.95)
             exp_id = await asyncio.to_thread(
                 self.store.upsert_experience,
                 str(item.get("category") or "enterprise_kb"),
@@ -1297,10 +1447,10 @@ class ModelBankServer:
                 {},
                 {"error": {"message": "'node_id' and 'base_url' are required"}},
             )
-        weight_f = float(req_body.get("weight", 1.0))
-        if not math.isfinite(weight_f) or weight_f <= 0.0:
+        weight_f = _parse_finite_float(req_body.get("weight", 1.0), "weight", default=1.0)
+        if weight_f <= 0.0:
             return 400, {}, {"error": {"message": "'weight' must be finite and > 0"}}
-        max_conc = max(1, min(4096, int(req_body.get("max_concurrent", self.config.max_concurrent_llm))))
+        max_conc = max(1, min(4096, _parse_int(req_body.get("max_concurrent", self.config.max_concurrent_llm), "max_concurrent", default=self.config.max_concurrent_llm)))
         node = BackendNode(
             node_id=node_id,
             base_url=base_url,
@@ -1586,6 +1736,7 @@ class ModelBankServer:
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        self._client_writers.add(writer)
         try:
             while True:
                 try:
@@ -1847,6 +1998,7 @@ class ModelBankServer:
         except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
             pass
         finally:
+            self._client_writers.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -1948,8 +2100,8 @@ class ModelBankServer:
                 return 400, {}, {"error": {"message": "Missing node_id in URL path"}}
             timeout_override: Optional[float] = None
             if "timeout_s" in query_params and query_params["timeout_s"]:
-                timeout_override = float(query_params["timeout_s"][0])
-                if not math.isfinite(timeout_override) or timeout_override <= 0.0:
+                timeout_override = _parse_finite_float(query_params["timeout_s"][0], "timeout_s")
+                if timeout_override <= 0.0:
                     return 400, {}, {"error": {"message": "'timeout_s' must be finite and > 0"}}
             return await self.handle_remove_backend(node_id, timeout_s=timeout_override)
 
@@ -1977,10 +2129,10 @@ class ModelBankServer:
                     {},
                     {"error": {"message": "Expert requires 'name' and 'modality'"}},
                 )
-            exp_timeout = float(body.get("timeout_s", 30.0))
-            if not math.isfinite(exp_timeout) or exp_timeout <= 0.0 or exp_timeout > 300.0:
+            exp_timeout = _parse_finite_float(body.get("timeout_s", 30.0), "timeout_s", default=30.0)
+            if exp_timeout <= 0.0 or exp_timeout > 300.0:
                 return 400, {}, {"error": {"message": "Expert 'timeout_s' must be finite in (0, 300]"}}
-            exp_conc = max(1, min(64, int(body.get("max_concurrent", 4))))
+            exp_conc = max(1, min(64, _parse_int(body.get("max_concurrent", 4), "max_concurrent", default=4)))
             spec = ExpertSpec(
                 name=str(body["name"]),
                 modality=str(body["modality"]),

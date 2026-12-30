@@ -419,6 +419,16 @@ class AntiPoisonSanitizer:
         dropped_reasons: List[str] = []
 
         for snip in snippets:
+            raw_url = (snip.url or "").strip()
+            try:
+                parsed_scheme = (urllib.parse.urlparse(raw_url).scheme or "").lower()
+            except Exception:
+                parsed_scheme = ""
+            if parsed_scheme not in ("http", "https"):
+                dropped_reasons.append(
+                    f"dropped_unsafe_scheme:{raw_url or 'unknown'}"
+                )
+                continue
             c_title, p_t, r_t = self.sanitize_text(snip.title)
             c_body, p_b, r_b = self.sanitize_text(snip.content)
             reasons = list(dict.fromkeys(r_t + r_b))
@@ -555,7 +565,7 @@ class SearXNGProvider(BaseSearchProvider):
         opener = make_safe_urllib_opener(allow_private=self.allow_private, block_redirects=False)
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "ModelBank/1.0.2", "Accept": "application/json"},
+            headers={"User-Agent": "ModelBank/1.0.3", "Accept": "application/json"},
         )
         with opener.open(req, timeout=self.timeout_s) as resp:
             if getattr(resp, "status", 200) >= 400:
@@ -605,7 +615,7 @@ class DuckDuckGoLiteProvider(BaseSearchProvider):
             "https://lite.duckduckgo.com/lite/",
             data=data,
             headers={
-                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0.2)",
+                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0.3)",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )

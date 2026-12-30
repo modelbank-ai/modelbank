@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1440,8 +1441,8 @@ class DiskEvolveStore:
             if (now_m - self._probe_ram_ts) < 5.0 and self._probe_ram_ts > 0.0:
                 return self._probe_cache_ram
             result = 100.0
-            try:
-                if os.path.exists("/proc/meminfo"):
+            if os.path.exists("/proc/meminfo"):
+                try:
                     info: Dict[str, float] = {}
                     with open("/proc/meminfo", "r", encoding="utf-8") as f:
                         for ln in f:
@@ -1453,24 +1454,48 @@ class DiskEvolveStore:
                         self._probe_cache_ram = result
                         self._probe_ram_ts = now_m
                         return result
-            except Exception:
-                pass
-            try:
-                tot = int(
-                    subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2.0).strip()
-                )
-                vm = subprocess.check_output(["vm_stat"], text=True, timeout=2.0)
-                ps_m = re.search(r"page size of (\d+) bytes", vm)
-                page_sz = int(ps_m.group(1)) if ps_m else 4096
-                avail_pages = 0
-                for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
-                    m = re.search(rf"{label}:\s+(\d+)", vm)
-                    if m:
-                        avail_pages += int(m.group(1))
-                if tot > 0 and avail_pages > 0:
-                    result = round(100.0 * float(avail_pages * page_sz) / float(tot), 2)
-            except Exception:
-                pass
+                except Exception:
+                    pass
+            elif sys.platform == "win32":
+                try:
+                    import ctypes
+
+                    class _MemoryStatusEx(ctypes.Structure):
+                        _fields_ = [
+                            ("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                        ]
+
+                    stat = _MemoryStatusEx()
+                    stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+                    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)) and stat.ullTotalPhys > 0:
+                        result = round(100.0 * float(stat.ullAvailPhys) / float(stat.ullTotalPhys), 2)
+                except Exception:
+                    pass
+            elif sys.platform == "darwin":
+                try:
+                    tot = int(
+                        subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2.0).strip()
+                    )
+                    vm = subprocess.check_output(["vm_stat"], text=True, timeout=2.0)
+                    ps_m = re.search(r"page size of (\d+) bytes", vm)
+                    page_sz = int(ps_m.group(1)) if ps_m else 4096
+                    avail_pages = 0
+                    for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                        m = re.search(rf"{label}:\s+(\d+)", vm)
+                        if m:
+                            avail_pages += int(m.group(1))
+                    if tot > 0 and avail_pages > 0:
+                        result = round(100.0 * float(avail_pages * page_sz) / float(tot), 2)
+                except Exception:
+                    pass
             self._probe_cache_ram = result
             self._probe_ram_ts = now_m
             return result
@@ -1804,6 +1829,41 @@ class DiskEvolveStore:
                     src_conn.close()
 
                 self._configure_pragmas()
+                self._init_schema(force_disable_fts5=not self.fts5_enabled)
+                if self.fts5_enabled:
+                    exp_fts_cnt = int(
+                        self._conn.execute("SELECT COUNT(*) AS c FROM experience_bank_fts").fetchone()["c"]
+                    )
+                    exp_act_cnt = int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) AS c FROM experience_bank WHERE superseded_by IS NULL"
+                        ).fetchone()["c"]
+                    )
+                    if exp_fts_cnt == 0 and exp_act_cnt > 0:
+                        for r in self._conn.execute(
+                            "SELECT id, category, title, content, keywords FROM experience_bank WHERE superseded_by IS NULL"
+                        ).fetchall():
+                            self._conn.execute(
+                                "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (int(r["id"]), r["category"], r["title"], r["content"], r["keywords"]),
+                            )
+                    web_fts_cnt = int(
+                        self._conn.execute("SELECT COUNT(*) AS c FROM web_evidence_fts").fetchone()["c"]
+                    )
+                    web_act_cnt = int(
+                        self._conn.execute("SELECT COUNT(*) AS c FROM web_evidence_cache").fetchone()["c"]
+                    )
+                    if web_fts_cnt == 0 and web_act_cnt > 0:
+                        for r in self._conn.execute(
+                            "SELECT query_hash, normalized_query, evidence_text FROM web_evidence_cache"
+                        ).fetchall():
+                            self._conn.execute(
+                                "INSERT INTO web_evidence_fts(query_hash, normalized_query, evidence_text) "
+                                "VALUES (?, ?, ?)",
+                                (r["query_hash"], r["normalized_query"], r["evidence_text"]),
+                            )
+                    self._conn.commit()
                 if self.ram_cache is not None:
                     self.ram_cache.clear()
                 old_fp = str(manifest.get("base_model_fingerprint") or "")

@@ -62,13 +62,29 @@ _DESTRUCTIVE_SHELL_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     (
         "rm_rf_root",
         re.compile(
-            r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*"
-            r"|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r[a-zA-Z]*"
+            r"\brm\s+"
+            r"(?:--no-preserve-root\s+)*"
+            r"(?:-[a-zA-Z]*r[a-zA-Z]*\s+(?:--no-preserve-root\s+)*-[a-zA-Z]*f[a-zA-Z]*"
+            r"|-[a-zA-Z]*f[a-zA-Z]*\s+(?:--no-preserve-root\s+)*-[a-zA-Z]*r[a-zA-Z]*"
             r"|-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*"
             r"|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*"
-            r"|--recursive\s+--force|--force\s+--recursive)"
-            r"(?:\s+--no-preserve-root)?(?:\s+--)?"
-            r"\s+(?:/(?:\*|\s|$|['\"])|/(?:etc|usr|var|bin|sbin|lib|lib64|boot|root|home|opt|sys|proc)(?:/\*|/|\s|$|['\"])|~(?:/\*|/|\s|$|['\"])|\$HOME(?:/\*|/|\s|$|['\"])|\$\{HOME\}(?:/\*|/|\s|$|['\"]))",
+            r"|--recursive\s+(?:--no-preserve-root\s+)*--force"
+            r"|--force\s+(?:--no-preserve-root\s+)*--recursive)"
+            r"(?:\s+--no-preserve-root)*(?:\s+--)?"
+            r"\s+['\"]?"
+            r"(?:/(?:\*|\s|$|['\";&|)])"
+            r"|/(?:etc|usr|var|bin|sbin|lib|lib64|boot|root|home|opt|sys|proc|Users|Applications|System|Library|Volumes)(?:/\*|/|\s|$|['\";&|)])"
+            r"|~(?:/\*|/|\s|$|['\";&|)])"
+            r"|\$HOME(?:/\*|/|\s|$|['\";&|)])"
+            r"|\$\{HOME\}(?:/\*|/|\s|$|['\";&|)]))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "windows_destructive_delete",
+        re.compile(
+            r"\b(?:rd|rmdir)\s+(?:/[sq]\s+){1,2}['\"]?(?:[A-Za-z]:\\(?:Windows|Users|Program\s+Files(?:\s+\(x86\))?|System32)(?:\\|\s|$|['\";&|)])|[A-Za-z]:\\(?:\s|$|['\";&|)]))"
+            r"|\bRemove-Item\b(?=[^\n]*-(?:Recurse|r)\b)(?=[^\n]*-(?:Force|fo)\b)[^\n]*['\"]?(?:[A-Za-z]:\\(?:Windows|Users|Program\s+Files(?:\s+\(x86\))?|System32)(?:\\|\s|$|['\";&|)])|[A-Za-z]:\\(?:\s|$|['\";&|)]))",
             re.IGNORECASE,
         ),
     ),
@@ -143,14 +159,24 @@ def _is_schema_string_type(prop_schema: Any) -> bool:
         return True
     if isinstance(ptype, list) and "string" in ptype and "integer" not in ptype and "number" not in ptype and "boolean" not in ptype:
         return True
+    for combinator in ("anyOf", "oneOf"):
+        variants = prop_schema.get(combinator)
+        if isinstance(variants, list) and variants:
+            non_null = [
+                v for v in variants
+                if not (isinstance(v, dict) and v.get("type") == "null")
+            ]
+            if non_null and all(_is_schema_string_type(v) for v in non_null):
+                return True
     return False
 
 
 def _coerce_param_value(raw_val: str, preserve_string: bool = False) -> Any:
     """Coerce XML parameter string into JSON primitive unless schema explicitly specifies string."""
-    s = (raw_val or "").strip()
     if preserve_string:
-        return s
+        # Strip only a single outer leading/trailing newline so line-1 indentation is preserved verbatim
+        return re.sub(r"^\r?\n|\r?\n$", "", raw_val or "")
+    s = (raw_val or "").strip()
     if not s:
         return ""
     if s in ("true", "false", "null"):

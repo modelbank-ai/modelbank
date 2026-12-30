@@ -1,4 +1,4 @@
-"""Comprehensive 35-test live end-to-end verification, security & chaos suite for ModelBank v1.0.2."""
+"""Comprehensive 43-test live end-to-end verification, security & chaos suite for ModelBank v1.0.3."""
 
 from __future__ import annotations
 
@@ -3310,7 +3310,7 @@ class TestModelBankEngine(unittest.TestCase):
 
         from modelbank.ui import render_control_plane_html
 
-        ui_html = render_control_plane_html(default_model='foo";alert(1);//</script>', version="1.0.2")
+        ui_html = render_control_plane_html(default_model='foo";alert(1);//</script>', version="1.0.3")
         self.assertNotIn('var DEFAULT_MODEL = "foo";alert(1);', ui_html)
         self.assertNotIn('</script>', ui_html.split("var DEFAULT_MODEL = ")[1].split(";")[0])
 
@@ -3479,16 +3479,662 @@ class TestModelBankEngine(unittest.TestCase):
             loaded = load_theme_css()
         self.assertEqual(loaded, sentinel)
 
-        # Normal repo lookup still loads the real stylesheet with v1.0.2 header
+        # Normal repo lookup still loads the real stylesheet with v1.0.3 header
         repo_css = load_theme_css()
         self.assertIn("ModelBank Studio Design Token", repo_css)
-        self.assertIn("v1.0.2", repo_css)
+        self.assertIn("v1.0.3", repo_css)
 
         # CLI parser includes `desktop` subcommand
         parsed = build_parser().parse_args(["desktop", "--port", "8099", "--no-browser"])
         self.assertEqual(parsed.command, "desktop")
         self.assertEqual(parsed.port, 8099)
         self.assertTrue(parsed.no_browser)
+
+    def test_36_c1_collaborator_preserves_tool_calls_and_strips_critic_payload(self) -> None:
+        """C1: Stage 1 tool_calls / XML <tool_call> / web_search pass through intact; Critic strips tools/tool_choice/response_format."""
+
+        async def _run() -> None:
+            store = DiskEvolveStore(db_path=self.tmp_path / "collab_c1.sqlite3")
+            try:
+                cfg = ModelBankConfig(
+                    data_dir=str(self.tmp_path / "collab_c1_d"),
+                    collaboration_mode="multi_expert",
+                )
+                collab = MultiExpertCollaborator(config=cfg, store=store)
+
+                # 1) Structured tool_calls preserved verbatim (only 1 backend call, no Critic/Stage-3)
+                calls_struct: List[Dict[str, Any]] = []
+
+                async def struct_tc_backend(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+                    calls_struct.append(payload)
+                    return (
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": None,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_shell_1",
+                                                "type": "function",
+                                                "function": {"name": "run_shell", "arguments": '{"cmd":"ls"}'},
+                                            }
+                                        ],
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        },
+                        "n1",
+                    )
+
+                resp, _n, _w, rep = await collab.run(
+                    req_body={"tools": [{"type": "function", "function": {"name": "run_shell"}}]},
+                    working_messages=[{"role": "user", "content": "Implement and test a Python module"}],
+                    base_payload={
+                        "messages": [{"role": "user", "content": "Implement and test a Python module"}],
+                        "tools": [{"type": "function", "function": {"name": "run_shell"}}],
+                        "tool_choice": "auto",
+                        "response_format": {"type": "json_object"},
+                    },
+                    user_prompt="Implement and test a Python module",
+                    invoke_backend=struct_tc_backend,
+                )
+                self.assertEqual(len(calls_struct), 1)
+                self.assertEqual(resp["choices"][0]["message"]["tool_calls"][0]["id"], "call_shell_1")
+                self.assertEqual(rep.critic_verdict, "SKIPPED")
+
+                # 2) XML <tool_call> preserved verbatim (no Critic overwrite)
+                calls_xml: List[Dict[str, Any]] = []
+
+                async def xml_tc_backend(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+                    calls_xml.append(payload)
+                    return (
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "<tool_call><function=web_search><parameter=query>sqlite wal</parameter></function></tool_call>",
+                                    }
+                                }
+                            ]
+                        },
+                        "n1",
+                    )
+
+                resp_x, _nx, _wx, rep_x = await collab.run(
+                    req_body={},
+                    working_messages=[{"role": "user", "content": "Debug this Python traceback in detail"}],
+                    base_payload={"messages": [{"role": "user", "content": "Debug this Python traceback in detail"}]},
+                    user_prompt="Debug this Python traceback in detail",
+                    invoke_backend=xml_tc_backend,
+                )
+                self.assertEqual(len(calls_xml), 1)
+                self.assertIn("<tool_call>", resp_x["choices"][0]["message"]["content"])
+                self.assertEqual(rep_x.critic_verdict, "SKIPPED")
+
+                # 3) Critic payload strips tools, tool_choice, response_format
+                seen_payloads: List[Dict[str, Any]] = []
+
+                async def prose_backend(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+                    seen_payloads.append(payload)
+                    if len(seen_payloads) == 1:
+                        return ({"choices": [{"message": {"content": "```python\nx = 1\n```"}}]}, "n1")
+                    return ({"choices": [{"message": {"content": '{"verdict": "PASS", "issues": []}'}}]}, "n1")
+
+                await collab.run(
+                    req_body={"modelbank_options": {"collaboration_mode": "auto"}},
+                    working_messages=[{"role": "user", "content": "Implement a clean Python helper function."}],
+                    base_payload={
+                        "messages": [{"role": "user", "content": "Implement a clean Python helper function."}],
+                        "tools": [{"type": "function", "function": {"name": "foo"}}],
+                        "tool_choice": "auto",
+                        "response_format": {"type": "json_object"},
+                    },
+                    user_prompt="Implement a clean Python helper function.",
+                    invoke_backend=prose_backend,
+                )
+                self.assertGreaterEqual(len(seen_payloads), 2)
+                critic_p = seen_payloads[1]
+                self.assertNotIn("tools", critic_p)
+                self.assertNotIn("tool_choice", critic_p)
+                self.assertNotIn("response_format", critic_p)
+            finally:
+                store.close()
+
+        asyncio.run(_run())
+
+    def test_37_c2_per_request_offline_kb_prefetch_and_effort_normalization(self) -> None:
+        """C2: Strips web_search upstream, honors offline/use_kb/prefetch toggles + cache isolation, normalizes outbound reasoning_effort."""
+        from modelbank.ui import render_control_plane_html
+
+        async def _run() -> None:
+            provider = ScriptedSearchProvider(mode="ok")
+            provider.snippets_to_return = [
+                SearchSnippet(
+                    title="SQLite WAL",
+                    url="https://sqlite.org/wal.html",
+                    content="WAL enables concurrent readers with one writer.",
+                )
+            ]
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c2_data"),
+                notification_mode="silent_audited",
+                collaboration_mode="off",
+                enable_speculative_prefetch=True,
+            )
+            seen_backend_payloads: List[Dict[str, Any]] = []
+            emit_web_call = False
+
+            async def fake_backend(payload: Dict[str, Any]) -> Dict[str, Any]:
+                nonlocal emit_web_call
+                seen_backend_payloads.append(dict(payload))
+                if emit_web_call and not any(m.get("role") == "tool" for m in payload.get("messages", [])):
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<tool_call><function=web_search><parameter=query>postgresql failover live</parameter></function></tool_call>",
+                                }
+                            }
+                        ]
+                    }
+                return {
+                    "choices": [{"message": {"role": "assistant", "content": "PostgreSQL 16 replication ready."}}]
+                }
+
+            srv = ModelBankServer(cfg, search_provider=provider, backend_caller=fake_backend)
+            await srv.start()
+            try:
+                srv.store.upsert_experience(
+                    category="ops",
+                    title="PostgreSQL Cluster Policy",
+                    content="Always keep postgresql 16 synchronous_commit enabled for primary clusters.",
+                    keywords="postgresql, replication, failover",
+                    source="admin_kb",
+                    confidence=0.98,
+                )
+
+                # 1) Offline + use_kb=False + prefetch=False -> strips web_search, 0 web calls, 0 kb hits, 0 prefetches
+                emit_web_call = True
+                st, _h, body = await srv.handle_chat_completions(
+                    {
+                        "model": "test-model",
+                        "web_search": False,
+                        "reasoning_effort": "off",
+                        "modelbank_options": {"web_search": False, "use_kb": False, "prefetch": False},
+                        "messages": [{"role": "user", "content": "Explain postgresql 16 replication failover."}],
+                    }
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(len(provider.calls), 0)
+                self.assertEqual(body["modelbank_meta"]["kb_hits"], 0)
+                self.assertFalse(body["modelbank_meta"]["search_used"])
+                self.assertEqual(srv.prefetcher.prefetches_scheduled, 0)
+                for p in seen_backend_payloads:
+                    self.assertNotIn("web_search", p)
+                    self.assertNotIn("reasoning_effort", p)
+
+                # 2) Cache isolation: same prompt with use_kb=True must NOT hit the use_kb=False cached entry
+                emit_web_call = False
+                before_calls = len(seen_backend_payloads)
+                st2, _h2, body2 = await srv.handle_chat_completions(
+                    {
+                        "model": "test-model",
+                        "modelbank_options": {"web_search": False, "use_kb": True, "prefetch": False},
+                        "messages": [{"role": "user", "content": "Explain postgresql 16 replication failover."}],
+                    }
+                )
+                self.assertEqual(st2, 200)
+                self.assertGreater(len(seen_backend_payloads), before_calls)
+                self.assertGreaterEqual(body2["modelbank_meta"]["kb_hits"], 1)
+                self.assertEqual(len(provider.calls), 0)
+                self.assertEqual(srv.prefetcher.prefetches_scheduled, 0)
+
+                # 3) Internal bandit "xhigh" maps to "high", explicit caller "xhigh" is preserved
+                from modelbank.evolve_loop import BanditArm
+                with mock.patch.object(
+                    srv.bandit,
+                    "select_arm",
+                    return_value=("knowledge_qa", BanditArm("deep_web", "xhigh", 4, True)),
+                ):
+                    seen_backend_payloads.clear()
+                    await srv.handle_chat_completions(
+                        {
+                            "bypass_cache": True,
+                            "messages": [{"role": "user", "content": "Internal bandit effort probe"}],
+                        }
+                    )
+                    self.assertEqual(seen_backend_payloads[-1].get("reasoning_effort"), "high")
+
+                    seen_backend_payloads.clear()
+                    await srv.handle_chat_completions(
+                        {
+                            "bypass_cache": True,
+                            "reasoning_effort": "xhigh",
+                            "messages": [{"role": "user", "content": "Explicit caller effort probe"}],
+                        }
+                    )
+                    self.assertEqual(seen_backend_payloads[-1].get("reasoning_effort"), "xhigh")
+            finally:
+                await srv.stop()
+
+        from unittest import mock
+        asyncio.run(_run())
+
+        html_doc = render_control_plane_html(version="1.0.3")
+        self.assertNotIn("payload.web_search = false", html_doc)
+        self.assertIn('collaboration_mode: state.caps.multiExpert ? "auto" : "off"', html_doc)
+        self.assertIn("use_kb: !!state.caps.vault", html_doc)
+        self.assertIn("prefetch: !state.caps.airGap && !!state.caps.prefetch", html_doc)
+
+    def test_38_c3_c4_h5_installers_release_workflow_and_dockerfile(self) -> None:
+        """C3/C4/H5/M4: Verify ditto extraction, Windows CLI/GUI separation, ubuntu-22.04 glibc 2.35, PEP 668 wheel unpack, tag check, and dynamic Docker healthcheck."""
+        root = Path(__file__).resolve().parent.parent
+        install_sh = (root / "scripts" / "install.sh").read_text(encoding="utf-8")
+        install_ps1 = (root / "scripts" / "install.ps1").read_text(encoding="utf-8")
+        release_yml = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+
+        # C3 & H5: install.sh
+        self.assertIn("/usr/bin/ditto -x -k", install_sh)
+        self.assertNotIn("unzip -q", install_sh)
+        self.assertIn('v*) TAG="${REQUESTED_TAG}"', install_sh)
+        self.assertNotIn("pip install --no-deps https://github.com/${REPO}/releases/latest\n", install_sh)
+        self.assertIn("python3 -m zipfile -e", install_sh)
+        self.assertNotIn("python3 -m pip install", install_sh)
+
+        # C4 & H5: install.ps1
+        self.assertIn("Stop-Process", install_ps1)
+        self.assertIn('if ($RequestedTag.StartsWith("v"))', install_ps1)
+        self.assertIn("ModelBank-Studio.exe", install_ps1)
+        self.assertIn("modelbank.exe", install_ps1)
+        self.assertIn("ModelBank Studio.lnk", install_ps1)
+
+        # C4 & H5: release.yml
+        self.assertIn("--name ModelBank-Studio", release_yml)
+        self.assertIn("--name modelbank `", release_yml)
+        self.assertIn("runs-on: ubuntu-22.04", release_yml)
+        self.assertIn("Depends: libc6 (>= 2.35)", release_yml)
+        self.assertIn("Assert release tag matches modelbank.__version__", release_yml)
+
+        # M4: Dockerfile dynamic port healthcheck
+        self.assertIn("MODELBANK_PORT", dockerfile.split("HEALTHCHECK")[1])
+
+    def test_39_h1_h2_m3_ui_xss_admin_key_tool_calls_think_images_and_a11y(self) -> None:
+        """H1/H2/M3: Safe source URL filtering, Studio Admin Key sessionStorage UI, streamed tool_calls & guard badge, unclosed <think>, image guards, contrast, EN placeholders."""
+        from modelbank.ui import render_control_plane_html
+
+        sanitizer = AntiPoisonSanitizer()
+        snips, _contras, dropped = sanitizer.cross_verify_snippets(
+            [
+                SearchSnippet(title="Evil JS", url="javascript:alert(1)", content="click me"),
+                SearchSnippet(title="Evil Data", url="data:text/html,<script>alert(1)</script>", content="hi"),
+                SearchSnippet(title="Good", url="https://docs.python.org/3/", content="Python documentation."),
+            ]
+        )
+        self.assertEqual(len(snips), 1)
+        self.assertEqual(snips[0].url, "https://docs.python.org/3/")
+        self.assertTrue(any("dropped_unsafe_scheme" in d for d in dropped))
+
+        html_doc = render_control_plane_html(version="1.0.3")
+        # H1: Strict http(s) check before rendering anchor
+        self.assertIn(r"/^https?:\/\//i.test(rawUrl)", html_doc)
+        # H2: Admin API Key input + sessionStorage + X-ModelBank-Admin-Key + 401 handler
+        self.assertIn('id="admin-api-key-input"', html_doc)
+        self.assertIn("window.sessionStorage", html_doc)
+        self.assertIn("X-ModelBank-Admin-Key", html_doc)
+        self.assertIn("function buildApiHeaders(", html_doc)
+        self.assertIn("handleUnauthorized(", html_doc)
+        # M3: Streamed delta.tool_calls, tool_guard badge, unclosed <think>, image guard + localStorage strip
+        self.assertIn("delta.tool_calls", html_doc)
+        self.assertIn("meta.tool_guard", html_doc)
+        self.assertIn(r"var openMatch = text.match(/<think>([\s\S]*)$/i);", html_doc)
+        self.assertIn("MAX_IMAGE_BYTES = 2.5 * 1024 * 1024", html_doc)
+        self.assertIn('!m.image.startsWith("data:")', html_doc)
+        # M3: Contrast fixes & localized EN placeholders
+        self.assertNotIn("color:var(--mb-gold);", html_doc)
+        self.assertNotIn("color:var(--mb-emerald);", html_doc)
+        self.assertNotIn('style="color:#16A34A;"', html_doc)
+        self.assertIn("kb_title_placeholder", html_doc)
+        self.assertIn("kb_content_placeholder", html_doc)
+        self.assertIn("exp_desc_placeholder", html_doc)
+
+    def test_40_h3_desktop_port_probe_fallback_reuse_lock_and_cli_routing(self) -> None:
+        """H3: Wildcard connect_ex port probe, fallback-range reuse, PID-scoped lock, SingletonLock lexists, and CLI symlink routing."""
+        import os as _os
+        import socket as _socket
+        import subprocess as _subprocess
+        import sys as _sys
+
+        from modelbank.desktop import (
+            _clear_desktop_lock,
+            _profile_singleton_alive,
+            _write_desktop_lock,
+            is_port_free,
+            resolve_desktop_port,
+        )
+
+        # 1) Wildcard 0.0.0.0 listener must make is_port_free("127.0.0.1", port) return False
+        wild = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        try:
+            wild.bind(("0.0.0.0", 0))
+            wild.listen(1)
+            bound_port = wild.getsockname()[1]
+            self.assertFalse(is_port_free("127.0.0.1", bound_port))
+        finally:
+            wild.close()
+
+        # 2) Fallback-range health reuse (Launch 2 finds healthy server on 8091)
+        port, reused = resolve_desktop_port(
+            host="127.0.0.1",
+            preferred_port=8088,
+            max_port=8095,
+            health_fn=lambda _h, p, _t: p == 8091,
+            port_free_fn=lambda _h, p: p not in (8088, 8091),
+        )
+        self.assertEqual((port, reused), (8091, True))
+
+        # 3) PID-scoped lock file & symlink SingletonLock detection via lexists
+        lock_file = self.tmp_path / "desktop.lock"
+        _write_desktop_lock(lock_file, 12345, "http://127.0.0.1:8088")
+        self.assertTrue(lock_file.is_file())
+        _clear_desktop_lock(lock_file, 99999)  # wrong PID must not delete
+        self.assertTrue(lock_file.is_file())
+        _clear_desktop_lock(lock_file, 12345)
+        self.assertFalse(lock_file.exists())
+
+        prof_dir = self.tmp_path / "chrome_prof"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(_profile_singleton_alive(prof_dir))
+        if _os.name != "nt":
+            _os.symlink("localhost-99999", prof_dir / "SingletonLock")
+            self.assertTrue(_profile_singleton_alive(prof_dir))
+
+        # 4) desktop_entry.py routes macOS Finder .app launch -> desktop_main,
+        #    and CLI wrapper / symlink name "modelbank" -> cli_main
+        root = Path(__file__).resolve().parent.parent
+        proc_app = _subprocess.run(
+            [
+                _sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); import scripts.desktop_entry as de; "
+                "hits = []; "
+                "de.desktop_main = lambda a: (hits.append(('desktop', list(a))), 0)[1]; "
+                "de.cli_main = lambda a: (hits.append(('cli', list(a))), 0)[1]; "
+                "sys.argv=['/Applications/ModelBank.app/Contents/MacOS/ModelBank', '-psn_0_12345']; "
+                "rc = de._entry(); assert rc == 0 and hits == [('desktop', [])], hits; "
+                "print('MACOS_APP_LAUNCH_OK')"
+                % str(root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_app.returncode, 0, proc_app.stderr)
+        self.assertIn("MACOS_APP_LAUNCH_OK", proc_app.stdout)
+
+        proc = _subprocess.run(
+            [
+                _sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); import scripts.desktop_entry as de; "
+                "sys.argv=['/usr/local/bin/modelbank', '--help']; raise SystemExit(de._entry())"
+                % str(root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("capsule-export", proc.stdout)
+        self.assertIn("doctor", proc.stdout)
+
+        proc_env = _subprocess.run(
+            [
+                _sys.executable,
+                "-c",
+                "import os, sys; os.environ['MODELBANK_CLI_MODE']='1'; "
+                "sys.path.insert(0, %r); import scripts.desktop_entry as de; "
+                "sys.argv=['/Applications/ModelBank.app/Contents/MacOS/ModelBank', '--help']; "
+                "raise SystemExit(de._entry())"
+                % str(root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_env.returncode, 0)
+        self.assertIn("capsule-export", proc_env.stdout)
+
+        # 5) build_macos_dmg.py launcher checks [ ! -t 1 ] and CLI symlink dispatch
+        dmg_script = (root / "scripts" / "build_macos_dmg.py").read_text(encoding="utf-8")
+        self.assertIn('if [ ! -t 1 ]; then', dmg_script)
+        self.assertIn('basename "$0"', dmg_script)
+
+    def test_41_h4_tool_guard_hardening_anyof_and_line1_indent(self) -> None:
+        """H4: Destructive rm flag order, macOS/Windows roots, Pydantic v2 anyOf Optional[str], and line-1 indentation."""
+        dangerous_cmds = [
+            "rm --no-preserve-root -rf /",
+            'rm -rf "/Users/alice"',
+            "rm -rf /Applications; echo done",
+            "rm -rf /System",
+            'rd /s /q "C:\\Windows"',
+            "Remove-Item -Path C:\\Users -Recurse -Force",
+        ]
+        for cmd in dangerous_cmds:
+            resp = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_bad",
+                                    "type": "function",
+                                    "function": {"name": "shell", "arguments": json.dumps({"command": cmd})},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+            _out, meta, hdr = normalize_and_guard_tool_calls(resp, {"tools": []})
+            self.assertGreaterEqual(len(meta["flagged_destructive"]), 1, f"Failed to flag: {cmd}")
+            self.assertEqual(hdr, "flagged_destructive", f"Wrong header for: {cmd}")
+
+        # Pydantic v2 Optional[str] via anyOf preserves "02138" AND line-1 indentation
+        pydantic_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_snippet",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "zip": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "code": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+                        },
+                    },
+                },
+            }
+        ]
+        xml_in = (
+            "<tool_call><function=write_snippet>"
+            "<parameter=zip>02138</parameter>"
+            "<parameter=code>\n    def greet():\n        return 'hi'\n</parameter>"
+            "</function></tool_call>"
+        )
+        calls, _cleaned = parse_xml_tool_calls(xml_in, tools=pydantic_tools)
+        self.assertEqual(len(calls), 1)
+        parsed_args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(parsed_args["zip"], "02138")
+        self.assertIsInstance(parsed_args["zip"], str)
+        self.assertEqual(parsed_args["code"], "    def greet():\n        return 'hi'")
+
+    def test_42_h6_ipv6_transition_ssrf_and_dns_rebinding_pinning(self) -> None:
+        """H6: Blocks IPv4-mapped/6to4/Teredo/NAT64/IPv4-compatible SSRF wrappers and pins resolved IP in async_http_post_json."""
+        import ipaddress as _ipaddress
+        from unittest import mock
+
+        from modelbank.config import _check_ip_allowed
+        from modelbank.server import async_http_post_json
+
+        always_blocked = [
+            "::ffff:169.254.169.254",
+            "2002:a9fe:a9fe::",
+            "64:ff9b::169.254.169.254",
+            "::169.254.169.254",
+            "2001:0000:4136:e378:8000:63bf:5601:5601",  # Teredo client = ~0x56015601 = 169.254.169.254
+        ]
+        for addr in always_blocked:
+            with self.assertRaises(ValueError, msg=f"Should block {addr}"):
+                _check_ip_allowed(_ipaddress.ip_address(addr), allow_private=True)
+
+        private_blocked = [
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:0001::",
+        ]
+        for addr in private_blocked:
+            with self.assertRaises(ValueError, msg=f"Should block private {addr}"):
+                _check_ip_allowed(_ipaddress.ip_address(addr), allow_private=False)
+
+        async def _run_pin() -> None:
+            loop = asyncio.get_running_loop()
+
+            # 1) DNS returning metadata IP is rejected before open_connection is ever called
+            async def fake_meta_addrinfo(_h, _p, type=0):
+                return [(2, 1, 6, "", ("169.254.169.254", 80))]
+
+            with mock.patch.object(loop, "getaddrinfo", side_effect=fake_meta_addrinfo), \
+                 mock.patch.object(asyncio, "open_connection") as mock_open:
+                with self.assertRaises(ValueError):
+                    await async_http_post_json("http://rebind.example/v1/chat/completions", {"hi": 1}, allow_private=False)
+                mock_open.assert_not_called()
+
+            # 2) Valid DNS result pins connect host directly to resolved IP (not hostname) and sets server_hostname for TLS
+            async def fake_pub_addrinfo(_h, _p, type=0):
+                return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+            connected_args: List[Tuple[Any, Any, Dict[str, Any]]] = []
+
+            async def fake_open(h, p, **kw):
+                connected_args.append((h, p, kw))
+                raise ConnectionRefusedError("stop after capture")
+
+            with mock.patch.object(loop, "getaddrinfo", side_effect=fake_pub_addrinfo), \
+                 mock.patch.object(asyncio, "open_connection", side_effect=fake_open):
+                with self.assertRaises(ConnectionRefusedError):
+                    await async_http_post_json("https://api.example.com/v1/chat/completions", {"hi": 1}, allow_private=False)
+            self.assertEqual(connected_args[0][0], "93.184.216.34")
+            self.assertEqual(connected_args[0][2].get("server_hostname"), "api.example.com")
+
+        asyncio.run(_run_pin())
+
+    def test_43_m1_m2_m4_shutdown_fts_rebuild_win_ram_and_bad_json_400(self) -> None:
+        """M1/M2/M4: Strong task refs + clean stop, non-FTS5 capsule import rebuilds FTS5, Windows RAM probe via ctypes, and HTTP 400 on bad JSON scalar types."""
+        import ctypes as _ctypes
+        import os as _os
+        import sys as _sys
+        from unittest import mock
+
+        # 1) M2: Non-FTS5 capsule import rebuilds FTS5 indexes inside FTS5-enabled store
+        no_fts_store = DiskEvolveStore(db_path=self.tmp_path / "no_fts.sqlite3", force_disable_fts5=True)
+        try:
+            no_fts_store.upsert_experience(
+                category="ops",
+                title="Capsule Rebuild Token",
+                content="Unique marker xylophone_wal_rebuild_43 stored without FTS5.",
+                keywords="xylophone_wal_rebuild_43",
+            )
+            no_fts_store.put_web_evidence(
+                query="unique rebuild web query",
+                evidence_obj={"snippets": [{"title": "Doc", "url": "https://sqlite.org/fts5.html", "content": "FTS5 rebuild test"}]},
+                trust_score=0.95,
+            )
+            cap_path = self.tmp_path / "no_fts_cap.tar.gz"
+            no_fts_store.export_capsule(cap_path, base_model_fingerprint="v1")
+        finally:
+            no_fts_store.close()
+
+        fts_store = DiskEvolveStore(db_path=self.tmp_path / "with_fts.sqlite3", force_disable_fts5=False)
+        try:
+            self.assertTrue(fts_store.fts5_enabled)
+            res = fts_store.import_capsule(cap_path, new_base_model_fingerprint="v1")
+            self.assertTrue(res["restored"])
+            exp_hits = fts_store.search_experiences("xylophone_wal_rebuild_43", top_k=3)
+            self.assertEqual(len(exp_hits), 1)
+            web_hits = fts_store.search_web_evidence_fuzzy("unique rebuild web query", top_k=2)
+            self.assertGreaterEqual(len(web_hits), 1)
+        finally:
+            fts_store.close()
+
+        # 2) M4: Windows RAM probe uses GlobalMemoryStatusEx and skips sysctl/vm_stat
+        ram_store = DiskEvolveStore(db_path=self.tmp_path / "win_ram.sqlite3")
+        try:
+            def fake_global_mem(ref_obj):
+                s = ref_obj._obj
+                s.ullTotalPhys = 1000
+                s.ullAvailPhys = 420
+                return 1
+
+            fake_kernel32 = mock.Mock()
+            fake_kernel32.GlobalMemoryStatusEx.side_effect = fake_global_mem
+            fake_windll = mock.Mock()
+            fake_windll.kernel32 = fake_kernel32
+            with mock.patch.object(_sys, "platform", "win32"), \
+                 mock.patch.object(_os.path, "exists", return_value=False), \
+                 mock.patch.object(_ctypes, "windll", fake_windll, create=True), \
+                 mock.patch("modelbank.storage.subprocess.check_output") as mock_sub:
+                ram_store._probe_ram_ts = 0.0
+                pct = ram_store._probe_ram_free_pct()
+            self.assertAlmostEqual(pct, 42.0, places=1)
+            mock_sub.assert_not_called()
+        finally:
+            ram_store.close()
+
+        # 3) M1 & M4: Strong task refs + clean stop AND HTTP 400 on bad JSON scalar types (never 502)
+        async def _srv_checks() -> None:
+            scfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "m1_m4_srv"),
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(scfg, backend_caller=lambda _p: asyncio.sleep(0, result={"choices": [{"message": {"content": "ok"}}]}))
+            h, p = await srv.start()
+            try:
+                # Attach a pending background task and verify stop() cleans it up cleanly
+                async def sleeper() -> None:
+                    await asyncio.sleep(30)
+
+                srv._track_task(asyncio.create_task(sleeper()))
+                self.assertGreaterEqual(len(srv._bg_tasks), 1)
+
+                bad_cases = [
+                    ("POST", "/v1/chat/completions", {"temperature": "not-a-number", "messages": [{"role": "user", "content": "hi"}]}),
+                    ("POST", "/v1/modelbank/feedback", {"prompt": "hi", "rating": ["bad"]}),
+                    ("POST", "/v1/modelbank/kb", {"title": "t", "content": "c", "confidence": {"bad": 1}}),
+                    ("POST", "/v1/modelbank/backends", {"node_id": "n2", "base_url": "http://127.0.0.1:9999", "weight": "heavy"}),
+                    ("POST", "/v1/modelbank/backends", {"node_id": "n3", "base_url": "http://127.0.0.1:9999", "max_concurrent": True}),
+                    ("POST", "/v1/modelbank/experts", {"name": "ex", "modality": "image", "timeout_s": "slow"}),
+                    ("DELETE", "/v1/modelbank/backends/default?timeout_s=oops", None),
+                ]
+                for meth, path, body in bad_cases:
+                    st, _rh, _raw = await http_request_raw(h, p, meth, path, body)
+                    self.assertEqual(st, 400, f"Expected 400 for {meth} {path} body={body}, got {st}")
+            finally:
+                await srv.stop()
+            self.assertEqual(len(srv._bg_tasks), 0)
+            self.assertEqual(len(srv._client_writers), 0)
+
+        asyncio.run(_srv_checks())
 
 
 if __name__ == "__main__":

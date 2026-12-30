@@ -38,6 +38,7 @@ _BLOCKED_METADATA_IPS = (
     ipaddress.ip_address("100.100.100.200"),
     ipaddress.ip_address("fd00:ec2::254"),
 )
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -60,32 +61,46 @@ def format_host_header(host: str, port: int) -> str:
     return f"{clean}:{port}"
 
 
+def _extract_embedded_ips(
+    ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+) -> list:
+    """Return ip_obj plus any embedded IPv4 addresses from IPv6 transition mechanisms."""
+    targets = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            targets.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            targets.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            teredo_server, teredo_client = ip_obj.teredo
+            targets.append(teredo_server)
+            targets.append(teredo_client)
+        if ip_obj in _NAT64_WELL_KNOWN_NET:
+            targets.append(ipaddress.IPv4Address(ip_obj.packed[12:]))
+        if ip_obj.packed[:12] == b"\x00" * 12 and int(ip_obj) > 1:
+            targets.append(ipaddress.IPv4Address(ip_obj.packed[12:]))
+    return targets
+
+
 def _check_ip_allowed(
     ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
     allow_private: bool,
 ) -> None:
-    """Reject link-local, cloud-metadata, unspecified, multicast, and (optionally) private/loopback IPs."""
-    target = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj
-    if (
-        target in _BLOCKED_METADATA_IPS
-        or ip_obj in _BLOCKED_METADATA_IPS
-        or target.is_link_local
-        or ip_obj.is_link_local
-        or target.is_unspecified
-        or ip_obj.is_unspecified
-        or target.is_multicast
-        or ip_obj.is_multicast
-    ):
-        raise ValueError(f"Outbound URL target IP {ip_obj} is blocked (metadata/link-local/unspecified/multicast)")
-    if not allow_private and (
-        target.is_private
-        or target.is_loopback
-        or target.is_reserved
-        or ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_reserved
-    ):
-        raise ValueError(f"Outbound URL target IP {ip_obj} is blocked (private/loopback disallowed)")
+    """Reject link-local, cloud-metadata, unspecified, multicast, IPv6 transition wrappers, and (optionally) private/loopback IPs."""
+    for target in _extract_embedded_ips(ip_obj):
+        if (
+            target in _BLOCKED_METADATA_IPS
+            or target.is_link_local
+            or target.is_unspecified
+            or target.is_multicast
+        ):
+            raise ValueError(f"Outbound URL target IP {ip_obj} is blocked (metadata/link-local/unspecified/multicast)")
+        if not allow_private and (
+            target.is_private
+            or target.is_loopback
+            or target.is_reserved
+        ):
+            raise ValueError(f"Outbound URL target IP {ip_obj} is blocked (private/loopback disallowed)")
 
 
 def validate_outbound_url(

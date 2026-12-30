@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.2-0A0A0A?style=flat-square" alt="v1.0.2" />
+  <img src="https://img.shields.io/badge/release-v1.0.3-0A0A0A?style=flat-square" alt="v1.0.3" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20(Commercial%20Free)-007552?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20external%20(pure%20stdlib)-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-18181B?style=flat-square" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-35%2F35%20passing-16A34A?style=flat-square" alt="35/35 Chaos & Security Tests" />
+  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-43%2F43%20passing-16A34A?style=flat-square" alt="43/43 Chaos & Security Tests" />
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 </p>
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.2`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
+> - **`ModelBank` Engine & Studio (`v1.0.3`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ## Download ModelBank App (macOS · Windows · Linux · Python)
@@ -41,7 +41,7 @@ Standalone binaries bundle Python and require **zero external dependencies**. Do
 | Platform | Package | Architecture | Download / Install |
 | :--- | :--- | :--- | :--- |
 | **macOS** | `.dmg` Installer / `.zip` (`ModelBank.app`) | Apple Silicon (`arm64`) | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
-| **Windows** | Standalone `.exe` / `.zip` (GUI + CLI) | `x64` | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
+| **Windows** | Standalone `.exe` (`ModelBank-Studio.exe`) / `.zip` (`ModelBank-Studio.exe` GUI + `modelbank.exe` CLI) | `x64` | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
 | **Linux** | `.deb` (Debian/Ubuntu) / `.tar.gz` | `x64` (`amd64`) | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
 | **Python (Any OS)** | Universal `.whl` / `.tar.gz` | Python 3.9–3.12 | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
 
@@ -59,7 +59,7 @@ irm https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/instal
 
 ```bash
 # Python universal wheel (zero third-party dependencies)
-pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.0.2-py3-none-any.whl
+pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.0.3-py3-none-any.whl
 modelbank desktop
 ```
 
@@ -91,7 +91,7 @@ modelbank desktop
 **ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.2`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
+> - **`ModelBank` Engine & Studio (`v1.0.3`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ---
@@ -223,7 +223,7 @@ modelbank serve \
 ### Docker Deployment (NVMe Volume + `/dev/shm` RAMDisk)
 
 ```bash
-docker build -t modelbank:1.0.2 .
+docker build -t modelbank:1.0.3 .
 docker run -d --name modelbank \
   -p 8088:8088 \
   --shm-size=1g \
@@ -231,7 +231,7 @@ docker run -d --name modelbank \
   -e MODELBANK_BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELBANK_MODEL=ModelBank/ModelBank-MB1-Ultra \
   -e MODELBANK_ADMIN_API_KEY=change-me-in-production \
-  modelbank:1.0.2
+  modelbank:1.0.3
 ```
 
 ---
@@ -313,13 +313,13 @@ modelbank capsule-import \
 
 ---
 
-## Verification, Security & Chaos Test Suite (32/32)
+## Verification, Security & Chaos Test Suite (43/43)
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Verifies all 32 production guarantees end-to-end:
+Verifies all 43 production guarantees end-to-end:
 1. **100-Concurrency Stampede & Single-Flight Coalescing** (`1` backend call for `100` concurrent requests + Tier-0 RAM & Tier-3 NVMe hits)
 2. **SQLite WAL Persistence Across Restarts, LRU Byte-Cap Eviction & Non-FTS5 EN/ZH Fallback**
 3. **3-Layer Anti-Poisoning, Outbound PII/Secret Redaction & Cross-Source Contradiction Detection**
@@ -352,6 +352,17 @@ Verifies all 32 production guarantees end-to-end:
 30. **RAMDisk `0o700`/`0o600` Hygiene, Symlink Rejection, Leftover `.tmp` Cleanup, SQLite WAL Rollback & Batched `mark_rpo_pairs_consumed`**
 31. **Async Native `MultiExpertCollaborator` (Surviving Parallel Candidates, Stage 3 Never Overwrites Passing Draft, Fenced Critic JSON `raw_decode`)**
 32. **Hardened `tool_guard` (Fenced Code Skip, Schema-Typed Strings, `NaN`/Inf Rejection, `[0, w-1]`/`[0, h-1]` Clamp, Expanded Destructive Rules, `block_destructive`), `NaN`-Safe LoRA Canary Gate, SSE `delta.tool_calls` & Safe JS Escaping**
+33. **Desktop Port Reuse & Fallback**
+34. **Cross-Platform Chromeless App Window Command Builder & PyInstaller `None` Stdio Safety**
+35. **PyInstaller `sys._MEIPASS` Theme CSS Resolution & CLI `desktop` Subcommand**
+36. **Multi-Expert `tool_calls` Passthrough Preservation & Critic Payload Stripping (`tools`/`tool_choice`/`response_format`)**
+37. **Per-Request Air-Gap/Offline/KB/Prefetch Toggles, Cache Isolation & Outbound `reasoning_effort` Normalization**
+38. **Installer & Release Hardening (`ditto` Code-Sign Preservation, Windows `modelbank.exe`/`ModelBank-Studio.exe` Split, `ubuntu-22.04` glibc 2.35, Zero-Pip PEP 668 Wheel Fallback & Dynamic Docker Healthcheck)**
+39. **Studio UI Security & Polish (DOM XSS Scheme Filter, `sessionStorage` Admin API Key, Streamed `delta.tool_calls` + `tool_guard` Chips, Unclosed `<think>`, Image Size/Storage Guard, WCAG AA Contrast & EN Placeholders)**
+40. **Desktop Lifecycle Hygiene (Wildcard `connect_ex` Probe, Fallback-Range Health Reuse, PID-Scoped `desktop.lock`, `SingletonLock` Check & CLI Symlink Routing)**
+41. **Hardened `tool_guard` Flag Ordering, macOS/Windows Destructive Rules, Pydantic v2 `anyOf`/`oneOf` & Line-1 Indentation Preservation**
+42. **IPv6 Transition SSRF Blocking (Mapped, 6to4, Teredo, NAT64, IPv4-Compatible) & Async DNS-Rebinding Pinning**
+43. **Clean Server Shutdown with Strong Task Refs, Non-FTS5 Capsule Import Rebuild, Windows `ctypes` RAM Probe & HTTP `400` on Malformed JSON Scalar Types**
 
 ---
 

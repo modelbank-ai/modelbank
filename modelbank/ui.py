@@ -1419,7 +1419,7 @@ __MODELBANK_THEME_CSS__
             <circle cx="26.2" cy="24.2" r="2.8" fill="#22C55E"/>
           </svg>
           <span class="brand-name">ModelBank</span>
-          <span class="brand-ver">v1.0.2</span>
+          <span class="brand-ver">v1.0.3</span>
         </div>
         <button id="toggle-search-btn" class="rail-icon-btn" type="button" title="搜索对话 / Search">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -1866,7 +1866,7 @@ __MODELBANK_THEME_CSS__
 
               <div class="tier-card tier-1">
                 <div class="tier-head">
-                  <div class="tier-kicker" style="color:#16A34A;">Tier-1</div>
+                  <div class="tier-kicker" style="color:var(--accent-primary);">Tier-1</div>
                   <span id="t1-nodes-pill" class="mb-badge mb-badge-emerald">1/1 online</span>
                 </div>
                 <div class="tier-name" data-i18n="tier1_name">GPU VRAM &amp; Prefix KV</div>
@@ -2139,7 +2139,7 @@ __MODELBANK_THEME_CSS__
                     </div>
                     <div class="audit-tile">
                       <div class="audit-tile-label" data-i18n="audit_poison">投毒 / 注入拦截次数</div>
-                      <div id="audit-poison" class="audit-tile-val" style="color:var(--mb-gold);">0</div>
+                      <div id="audit-poison" class="audit-tile-val" style="color:var(--badge-gold-fg);">0</div>
                     </div>
                     <div class="audit-tile">
                       <div class="audit-tile-label" data-i18n="audit_fallback">断网无感降级次数</div>
@@ -2147,7 +2147,7 @@ __MODELBANK_THEME_CSS__
                     </div>
                     <div class="audit-tile">
                       <div class="audit-tile-label" data-i18n="audit_prefetch">投机预取 / 审计日志</div>
-                      <div id="audit-prefetch" class="audit-tile-val" style="color:var(--mb-emerald);">0 / 0</div>
+                      <div id="audit-prefetch" class="audit-tile-val" style="color:var(--accent-primary);">0 / 0</div>
                     </div>
                   </div>
                 </section>
@@ -2175,7 +2175,7 @@ __MODELBANK_THEME_CSS__
               <article class="mb-card">
                 <div class="expert-card-top">
                   <div style="display:flex;gap:12px;align-items:flex-start;">
-                    <div class="expert-icon-box" style="color:var(--mb-gold);">
+                    <div class="expert-icon-box" style="color:var(--badge-gold-fg);">
                       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                     </div>
                     <div>
@@ -2270,7 +2270,7 @@ __MODELBANK_THEME_CSS__
       <div class="modal-health-strip">
         <div>
           <div style="font-size:11px;color:var(--text-muted);">Engine Status</div>
-          <div id="modal-health-val" style="font-family:var(--mb-font-mono);font-size:13px;font-weight:700;color:var(--mb-emerald);margin-top:3px;">Healthy</div>
+          <div id="modal-health-val" style="font-family:var(--mb-font-mono);font-size:13px;font-weight:700;color:var(--accent-primary);margin-top:3px;">Healthy</div>
         </div>
         <div>
           <div style="font-size:11px;color:var(--text-muted);">RAM / SSD Free</div>
@@ -2279,6 +2279,18 @@ __MODELBANK_THEME_CSS__
         <div>
           <div style="font-size:11px;color:var(--text-muted);">Web Circuit</div>
           <div id="modal-cb-val" style="font-family:var(--mb-font-mono);font-size:13px;font-weight:700;color:var(--text-primary);margin-top:3px;">CLOSED</div>
+        </div>
+      </div>
+
+      <div class="partner-card" style="padding:12px 14px;margin-bottom:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+          <label for="admin-api-key-input" style="font-size:12.5px;font-weight:600;color:var(--text-primary);" data-i18n="admin_key_label">管理密钥 (Admin API Key)</label>
+          <span style="font-size:11px;color:var(--text-muted);" data-i18n="admin_key_hint">仅保存在当前标签页 sessionStorage</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input id="admin-api-key-input" class="mb-input mb-input-mono" type="password" autocomplete="off" placeholder="MODELBANK_ADMIN_API_KEY (optional)" />
+          <button id="save-admin-key-btn" type="button" class="mb-btn mb-btn-primary mb-btn-sm" data-i18n="save_btn">保存</button>
+          <button id="clear-admin-key-btn" type="button" class="mb-btn mb-btn-ghost mb-btn-sm" data-i18n="clear_btn">清除</button>
         </div>
       </div>
 
@@ -2370,6 +2382,8 @@ __MODELBANK_THEME_CSS__
       var DEFAULT_MODEL = __MODELBANK_DEFAULT_MODEL_JS__;
       var VALID_VIEWS = ["chat", "models", "cluster", "knowledge", "experts"];
       var THREADS_KEY = "modelbank_studio_threads_v1";
+      var ADMIN_KEY_STORAGE = "modelbank_admin_api_key";
+      var MAX_IMAGE_BYTES = 2.5 * 1024 * 1024;
 
       var I18N = {
         zh: {
@@ -2383,6 +2397,18 @@ __MODELBANK_THEME_CSS__
           rail_recents: "最近对话",
           proj_shader: "3D Shader 实验室",
           search_placeholder: "筛选对话…",
+          kb_title_placeholder: "例如：生产集群超时规范",
+          kb_content_placeholder: "输入团队规范、内部端口、API 约束或纠偏事实…",
+          exp_desc_placeholder: "描述该微专家的能力（例如：本地 FLUX / ComfyUI 渲染节点）",
+          admin_key_label: "管理密钥 (Admin API Key)",
+          admin_key_hint: "仅保存在当前标签页 sessionStorage",
+          save_btn: "保存",
+          clear_btn: "清除",
+          admin_key_saved: "管理密钥已保存到当前会话 ✓",
+          admin_key_cleared: "已清除管理密钥",
+          admin_key_required: "需要管理密钥 (HTTP 401)，请在设置中输入 Admin API Key",
+          image_too_large: "图片超过 2.5 MB 上限，请压缩后再上传。",
+          tool_call_label: "工具调用",
           web_auto_badge: "Web Auto",
           web_offline_badge: "纯离线",
           greeting_title: "今天想一起攻克什么？",
@@ -2538,6 +2564,18 @@ __MODELBANK_THEME_CSS__
           rail_recents: "Recents",
           proj_shader: "3D Shader Lab",
           search_placeholder: "Filter chats…",
+          kb_title_placeholder: "e.g., Production cluster timeout policy",
+          kb_content_placeholder: "Enter team standards, internal ports, API constraints, or verified facts…",
+          exp_desc_placeholder: "Describe this worker (e.g., local FLUX / ComfyUI render node)",
+          admin_key_label: "Admin API Key",
+          admin_key_hint: "Stored only in this tab's sessionStorage",
+          save_btn: "Save",
+          clear_btn: "Clear",
+          admin_key_saved: "Admin API Key saved for this session ✓",
+          admin_key_cleared: "Admin API Key cleared",
+          admin_key_required: "Admin API Key required (HTTP 401) — enter it in Settings",
+          image_too_large: "Image exceeds 2.5 MB limit; please resize before uploading.",
+          tool_call_label: "Tool Call",
           web_auto_badge: "Web Auto",
           web_offline_badge: "Offline",
           greeting_title: "What's on your mind today?",
@@ -2874,9 +2912,63 @@ __MODELBANK_THEME_CSS__
         state.threads = JSON.parse(JSON.stringify(SAMPLE_THREADS));
       }
 
+      function getAdminKey() {
+        try { return window.sessionStorage.getItem(ADMIN_KEY_STORAGE) || ""; } catch (_e) { return ""; }
+      }
+
+      function setAdminKey(val) {
+        var clean = String(val || "").trim();
+        try {
+          if (clean) window.sessionStorage.setItem(ADMIN_KEY_STORAGE, clean);
+          else window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+        } catch (_e) {}
+        var inp = document.getElementById("admin-api-key-input");
+        if (inp) inp.value = clean;
+      }
+
+      function buildApiHeaders(withJson) {
+        var hdrs = {};
+        if (withJson) hdrs["Content-Type"] = "application/json";
+        var key = getAdminKey();
+        if (key) hdrs["X-ModelBank-Admin-Key"] = key;
+        return hdrs;
+      }
+
+      function handleUnauthorized(status) {
+        if (status === 401) {
+          showToast(t("admin_key_required"));
+          if (creditsModal) creditsModal.classList.add("open");
+          var inp = document.getElementById("admin-api-key-input");
+          if (inp) setTimeout(function () { inp.focus(); }, 60);
+          return true;
+        }
+        return false;
+      }
+
       function saveThreads() {
         try {
-          window.localStorage.setItem(THREADS_KEY, JSON.stringify(state.threads.slice(0, 24)));
+          var slim = state.threads.slice(0, 24).map(function (th) {
+            return {
+              id: th.id,
+              sample: !!th.sample,
+              title: th.title,
+              title_zh: th.title_zh,
+              title_en: th.title_en,
+              messages: (th.messages || []).map(function (m) {
+                var copy = {
+                  role: m.role,
+                  content: m.content,
+                  reasoning: m.reasoning || "",
+                  meta: m.meta || null
+                };
+                if (m.image && typeof m.image === "string" && !m.image.startsWith("data:")) {
+                  copy.image = m.image;
+                }
+                return copy;
+              })
+            };
+          });
+          window.localStorage.setItem(THREADS_KEY, JSON.stringify(slim));
         } catch (_e) {}
       }
 
@@ -3129,6 +3221,12 @@ __MODELBANK_THEME_CSS__
         if (chatIn) chatIn.placeholder = t("chat_placeholder");
         var searchIn = document.getElementById("sidebar-search-input");
         if (searchIn) searchIn.placeholder = t("search_placeholder");
+        var kbTitleIn = document.getElementById("kb-title-input");
+        if (kbTitleIn) kbTitleIn.placeholder = t("kb_title_placeholder");
+        var kbContentIn = document.getElementById("kb-content-input");
+        if (kbContentIn) kbContentIn.placeholder = t("kb_content_placeholder");
+        var expDescIn = document.getElementById("exp-desc-input");
+        if (expDescIn) expDescIn.placeholder = t("exp_desc_placeholder");
         setEffort(state.effort);
         renderCapabilityChips();
         renderRecentsList();
@@ -3225,9 +3323,15 @@ __MODELBANK_THEME_CSS__
 
       function splitThinkTags(rawText) {
         var text = String(rawText || "");
-        var match = text.match(/<think>([\\s\\S]*?)<\\/think>/i);
-        if (!match) return { reasoning: "", answer: text };
-        return { reasoning: match[1].trim(), answer: text.replace(match[0], "").trim() };
+        var closed = text.match(/<think>([\\s\\S]*?)<\\/think>/i);
+        if (closed) {
+          return { reasoning: closed[1].trim(), answer: text.replace(closed[0], "").trim() };
+        }
+        var openMatch = text.match(/<think>([\\s\\S]*)$/i);
+        if (openMatch) {
+          return { reasoning: openMatch[1].trim(), answer: text.slice(0, openMatch.index).trim() };
+        }
+        return { reasoning: "", answer: text };
       }
 
       /* ==============================================================
@@ -3299,6 +3403,12 @@ __MODELBANK_THEME_CSS__
         mdBody.className = "md-body";
         mdBody.innerHTML = '<span style="color:var(--text-faint);">…</span>';
 
+        var toolCallsBox = document.createElement("div");
+        toolCallsBox.style.display = "none";
+        toolCallsBox.style.marginTop = "8px";
+        toolCallsBox.style.flexDirection = "column";
+        toolCallsBox.style.gap = "6px";
+
         var metaRow = document.createElement("div");
         metaRow.className = "mb-meta-row";
         metaRow.style.display = "none";
@@ -3342,6 +3452,7 @@ __MODELBANK_THEME_CSS__
         wrap.appendChild(head);
         wrap.appendChild(thinkDetails);
         wrap.appendChild(mdBody);
+        wrap.appendChild(toolCallsBox);
         wrap.appendChild(metaRow);
         wrap.appendChild(fbRow);
         wrap.appendChild(corrBox);
@@ -3356,7 +3467,7 @@ __MODELBANK_THEME_CSS__
           try {
             var res = await fetch("/v1/modelbank/feedback", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: buildApiHeaders(true),
               body: JSON.stringify({
                 prompt: msgState.userPrompt,
                 response: msgState.finalAnswer,
@@ -3366,10 +3477,15 @@ __MODELBANK_THEME_CSS__
                 arm_id: (msgState.meta && msgState.meta.arm_id) || "balanced_kb"
               })
             });
+            if (handleUnauthorized(res.status)) {
+              fbStatus.textContent = t("admin_key_required");
+              fbStatus.style.color = "var(--mb-rose)";
+              return;
+            }
             var data = await res.json();
             if (res.ok) {
               fbStatus.textContent = t("fb_evolved") + data.kb_version + (data.experience_id ? " (#" + data.experience_id + ")" : "");
-              fbStatus.style.color = "var(--mb-emerald)";
+              fbStatus.style.color = "var(--accent-primary)";
               corrBox.classList.remove("open");
               refreshTelemetry();
             } else {
@@ -3397,14 +3513,37 @@ __MODELBANK_THEME_CSS__
         });
 
         return {
-          update: function (reasoningText, answerText) {
+          update: function (reasoningText, answerText, toolCallsList) {
             var parsed = splitThinkTags(answerText);
             var combinedReasoning = [reasoningText, parsed.reasoning].filter(Boolean).join("\\n").trim();
             if (combinedReasoning) {
               thinkDetails.style.display = "block";
               thinkBody.textContent = combinedReasoning;
             }
-            mdBody.innerHTML = renderSafeMarkdown(parsed.answer);
+            var hasTools = Array.isArray(toolCallsList) && toolCallsList.length > 0;
+            if (parsed.answer || !hasTools) {
+              mdBody.style.display = "block";
+              mdBody.innerHTML = renderSafeMarkdown(parsed.answer);
+            } else {
+              mdBody.style.display = "none";
+            }
+            if (hasTools) {
+              toolCallsBox.innerHTML = toolCallsList.map(function (tc) {
+                var fnName = (tc && tc.function && tc.function.name) || "tool";
+                var fnArgs = (tc && tc.function && tc.function.arguments) || "{}";
+                return (
+                  '<div class="md-code-block" style="margin:0;">' +
+                    '<div class="md-code-head">' +
+                      '<span>' + escapeHtml(t("tool_call_label")) + ': ' + escapeHtml(fnName) + '</span>' +
+                    '</div>' +
+                    '<pre style="margin:0;padding:8px 12px;font-size:12px;"><code>' + escapeHtml(fnArgs) + '</code></pre>' +
+                  '</div>'
+                );
+              }).join("");
+              toolCallsBox.style.display = "flex";
+            } else {
+              toolCallsBox.style.display = "none";
+            }
             msgState.finalAnswer = parsed.answer;
             chatMessagesScroll.scrollTop = chatMessagesScroll.scrollHeight;
           },
@@ -3420,6 +3559,18 @@ __MODELBANK_THEME_CSS__
               if (col.self_corrected) colText += " · " + t("meta_self_corrected");
               chips.push('<span class="mb-badge mb-badge-emerald">' + escapeHtml(colText) + '</span>');
             }
+            if (meta.tool_guard) {
+              var tg = meta.tool_guard;
+              if (Array.isArray(tg.blocked_destructive) && tg.blocked_destructive.length > 0) {
+                chips.push('<span class="mb-badge mb-badge-rose">Guard: blocked ' + tg.blocked_destructive.length + '</span>');
+              } else if (Array.isArray(tg.flagged_destructive) && tg.flagged_destructive.length > 0) {
+                chips.push('<span class="mb-badge mb-badge-gold">Guard: flagged ' + tg.flagged_destructive.length + '</span>');
+              } else if (Array.isArray(tg.clamped_actions) && tg.clamped_actions.length > 0) {
+                chips.push('<span class="mb-badge mb-badge-gold">Guard: clamped ' + tg.clamped_actions.length + '</span>');
+              } else if (Number(tg.normalized_count || 0) > 0) {
+                chips.push('<span class="mb-badge mb-badge-cyan">Guard: normalized ' + Number(tg.normalized_count) + '</span>');
+              }
+            }
             if (meta.cache_hit && meta.cache_hit !== "miss") {
               chips.push('<span class="mb-badge mb-badge-cyan">' + escapeHtml(t("meta_cache")) + ': ' + escapeHtml(meta.cache_hit) + '</span>');
             }
@@ -3434,9 +3585,14 @@ __MODELBANK_THEME_CSS__
             }
             if (Array.isArray(meta.sources) && meta.sources.length > 0) {
               meta.sources.slice(0, 4).forEach(function (src, idx) {
-                var label = escapeHtml((src.title || src.url || ("Source " + (idx + 1))).slice(0, 30));
-                var href = escapeHtml(src.url || "#");
-                chips.push('<a class="mb-badge mb-badge-emerald" style="text-decoration:none;" href="' + href + '" target="_blank" rel="noopener">[' + (idx + 1) + '] ' + label + '</a>');
+                var rawUrl = String((src && src.url) || "").trim();
+                var label = escapeHtml(((src && src.title) || rawUrl || ("Source " + (idx + 1))).slice(0, 30));
+                if (/^https?:\\/\\//i.test(rawUrl)) {
+                  var href = escapeHtml(rawUrl);
+                  chips.push('<a class="mb-badge mb-badge-emerald" style="text-decoration:none;" href="' + href + '" target="_blank" rel="noopener">[' + (idx + 1) + '] ' + label + '</a>');
+                } else {
+                  chips.push('<span class="mb-badge mb-badge-slate">[' + (idx + 1) + '] ' + label + '</span>');
+                }
               });
             }
             if (chips.length > 0) {
@@ -3472,15 +3628,24 @@ __MODELBANK_THEME_CSS__
           stream: true,
           messages: state.conversation.slice(),
           modelbank_options: {
-            collaboration_mode: state.caps.multiExpert ? "multi_expert" : "off"
+            collaboration_mode: state.caps.multiExpert ? "auto" : "off",
+            web_search: !(state.caps.airGap || !state.caps.webSearch),
+            use_kb: !!state.caps.vault,
+            prefetch: !state.caps.airGap && !!state.caps.prefetch
           }
         };
         if (state.effort) payload.effort = state.effort;
-        if (state.caps.airGap || !state.caps.webSearch) payload.web_search = false;
 
         var reasoningAcc = "";
         var contentAcc = "";
+        var toolCallsMap = {};
         var finalMeta = null;
+
+        function getToolCallsList() {
+          return Object.keys(toolCallsMap)
+            .sort(function (a, b) { return Number(a) - Number(b); })
+            .map(function (k) { return toolCallsMap[k]; });
+        }
 
         try {
           var resp = await fetch("/v1/chat/completions", {
@@ -3490,7 +3655,7 @@ __MODELBANK_THEME_CSS__
           });
           if (!resp.ok) {
             var errText = await resp.text();
-            assistantCard.update("", "HTTP " + resp.status + ": " + errText);
+            assistantCard.update("", "HTTP " + resp.status + ": " + errText, []);
             return;
           }
           var reader = resp.body.getReader();
@@ -3515,7 +3680,20 @@ __MODELBANK_THEME_CSS__
                 var delta = (choice && choice.delta) || {};
                 if (delta.reasoning_content) reasoningAcc += delta.reasoning_content;
                 if (delta.content) contentAcc += delta.content;
-                assistantCard.update(reasoningAcc, contentAcc);
+                if (Array.isArray(delta.tool_calls)) {
+                  delta.tool_calls.forEach(function (dt) {
+                    var tidx = String(dt.index != null ? dt.index : 0);
+                    if (!toolCallsMap[tidx]) {
+                      toolCallsMap[tidx] = { id: dt.id || "", type: dt.type || "function", function: { name: "", arguments: "" } };
+                    }
+                    if (dt.id) toolCallsMap[tidx].id = dt.id;
+                    if (dt.function) {
+                      if (dt.function.name) toolCallsMap[tidx].function.name += dt.function.name;
+                      if (dt.function.arguments) toolCallsMap[tidx].function.arguments += dt.function.arguments;
+                    }
+                  });
+                }
+                assistantCard.update(reasoningAcc, contentAcc, getToolCallsList());
               } catch (_ignore) {}
             }
           }
@@ -3726,7 +3904,7 @@ __MODELBANK_THEME_CSS__
                 '<td><span class="mb-badge mb-badge-indigo">' + escapeHtml(bucket) + '</span></td>' +
                 '<td>' + escapeHtml(a.arm_id) + '</td>' +
                 '<td>' + Number(a.pulls || 0) + '</td>' +
-                '<td style="color:var(--mb-emerald);">' + Number(a.mean_reward || 0).toFixed(3) + '</td>' +
+                '<td style="color:var(--accent-primary);">' + Number(a.mean_reward || 0).toFixed(3) + '</td>' +
                 '<td>' + Number(a.avg_latency_ms || 0).toFixed(0) + ' ms</td>' +
               '</tr>'
             );
@@ -3800,11 +3978,19 @@ __MODELBANK_THEME_CSS__
         var msg = document.getElementById("backend-form-msg");
         msg.textContent = (state.lang === "zh" ? "正在优雅摘流 " : "Draining ") + nodeId + "...";
         try {
-          var resp = await fetch("/v1/modelbank/backends/" + encodeURIComponent(nodeId), { method: "DELETE" });
+          var resp = await fetch("/v1/modelbank/backends/" + encodeURIComponent(nodeId), {
+            method: "DELETE",
+            headers: buildApiHeaders(false)
+          });
+          if (handleUnauthorized(resp.status)) {
+            msg.textContent = t("admin_key_required");
+            msg.style.color = "var(--mb-rose)";
+            return;
+          }
           var data = await resp.json();
           if (resp.ok) {
             msg.textContent = (state.lang === "zh" ? "已安全下线 " : "Drained cleanly: ") + nodeId;
-            msg.style.color = "var(--mb-emerald)";
+            msg.style.color = "var(--accent-primary)";
             showToast(msg.textContent);
           } else {
             msg.textContent = "Error: " + ((data.error && data.error.message) || resp.status);
@@ -3966,7 +4152,28 @@ __MODELBANK_THEME_CSS__
         closeAllPopovers();
       });
 
-      /* Multimodal Image Upload */
+      /* Multimodal Image Upload & Paste (<2.5 MB client guard) */
+      function attachImageFile(file) {
+        if (!file) return;
+        if (file.size > MAX_IMAGE_BYTES) {
+          showToast(t("image_too_large"));
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var dataUri = String(reader.result || "");
+          if (dataUri.length > MAX_IMAGE_BYTES * 1.45) {
+            showToast(t("image_too_large"));
+            return;
+          }
+          state.pendingImage = { name: file.name || "pasted.png", dataUri: dataUri };
+          document.getElementById("attach-thumb").src = state.pendingImage.dataUri;
+          document.getElementById("attach-filename").textContent = (file.name || "pasted.png").slice(0, 26);
+          document.getElementById("attach-chip").classList.add("has-file");
+        };
+        reader.readAsDataURL(file);
+      }
+
       var uploadInput = document.getElementById("image-upload-input");
       document.getElementById("pop-upload-btn").addEventListener("click", function () {
         closeAllPopovers();
@@ -3974,15 +4181,17 @@ __MODELBANK_THEME_CSS__
       });
       uploadInput.addEventListener("change", function () {
         var file = uploadInput.files && uploadInput.files[0];
-        if (!file) return;
-        var reader = new FileReader();
-        reader.onload = function () {
-          state.pendingImage = { name: file.name, dataUri: String(reader.result || "") };
-          document.getElementById("attach-thumb").src = state.pendingImage.dataUri;
-          document.getElementById("attach-filename").textContent = file.name.slice(0, 26);
-          document.getElementById("attach-chip").classList.add("has-file");
-        };
-        reader.readAsDataURL(file);
+        attachImageFile(file);
+      });
+      chatInput.addEventListener("paste", function (ev) {
+        var items = ev.clipboardData && ev.clipboardData.items;
+        if (!items) return;
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].type && items[i].type.indexOf("image/") === 0) {
+            var f = items[i].getAsFile();
+            if (f) { attachImageFile(f); ev.preventDefault(); break; }
+          }
+        }
       });
       document.getElementById("remove-attach-btn").addEventListener("click", clearPendingImage);
 
@@ -4077,13 +4286,18 @@ __MODELBANK_THEME_CSS__
         try {
           var resp = await fetch("/v1/modelbank/backends", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: buildApiHeaders(true),
             body: JSON.stringify({ node_id: nodeId, backend_type: backendType, base_url: baseUrl, weight: 1.0 })
           });
+          if (handleUnauthorized(resp.status)) {
+            msg.textContent = t("admin_key_required");
+            msg.style.color = "var(--mb-rose)";
+            return;
+          }
           var data = await resp.json();
           if (resp.ok) {
             msg.textContent = (state.lang === "zh" ? "节点已热上线：" : "Node online: ") + nodeId;
-            msg.style.color = "var(--mb-emerald)";
+            msg.style.color = "var(--accent-primary)";
             document.getElementById("node-id-input").value = "";
             document.getElementById("node-url-input").value = "";
             showToast(msg.textContent);
@@ -4111,13 +4325,18 @@ __MODELBANK_THEME_CSS__
         try {
           var resp = await fetch("/v1/modelbank/kb", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: buildApiHeaders(true),
             body: JSON.stringify({ title: title || "private_fact", category: category, content: content })
           });
+          if (handleUnauthorized(resp.status)) {
+            msg.textContent = t("admin_key_required");
+            msg.style.color = "var(--mb-rose)";
+            return;
+          }
           var data = await resp.json();
           if (resp.ok) {
             msg.textContent = (state.lang === "zh" ? "已录入经验库！KB v" : "Ingested! KB v") + data.kb_version;
-            msg.style.color = "var(--mb-emerald)";
+            msg.style.color = "var(--accent-primary)";
             document.getElementById("kb-title-input").value = "";
             document.getElementById("kb-content-input").value = "";
             showToast(msg.textContent);
@@ -4146,7 +4365,7 @@ __MODELBANK_THEME_CSS__
         try {
           var resp = await fetch("/v1/modelbank/experts", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: buildApiHeaders(true),
             body: JSON.stringify({
               name: name,
               modality: modality,
@@ -4155,10 +4374,15 @@ __MODELBANK_THEME_CSS__
               enabled: true
             })
           });
+          if (handleUnauthorized(resp.status)) {
+            msg.textContent = t("admin_key_required");
+            msg.style.color = "var(--mb-rose)";
+            return;
+          }
           var data = await resp.json();
           if (resp.ok) {
             msg.textContent = (state.lang === "zh" ? "微专家挂载成功：" : "Worker attached: ") + name;
-            msg.style.color = "var(--mb-emerald)";
+            msg.style.color = "var(--accent-primary)";
             document.getElementById("exp-url-input").value = "";
             document.getElementById("exp-desc-input").value = "";
             showToast(msg.textContent);
@@ -4175,7 +4399,17 @@ __MODELBANK_THEME_CSS__
 
       /* Credits / Settings Modal */
       var creditsModal = document.getElementById("credits-modal");
+      document.getElementById("save-admin-key-btn").addEventListener("click", function () {
+        setAdminKey(document.getElementById("admin-api-key-input").value);
+        showToast(t("admin_key_saved"));
+      });
+      document.getElementById("clear-admin-key-btn").addEventListener("click", function () {
+        setAdminKey("");
+        showToast(t("admin_key_cleared"));
+      });
       document.getElementById("open-credits-btn").addEventListener("click", function () {
+        var inp = document.getElementById("admin-api-key-input");
+        if (inp) inp.value = getAdminKey();
         creditsModal.classList.add("open");
       });
       document.getElementById("close-credits-btn").addEventListener("click", function () {
@@ -4207,6 +4441,8 @@ __MODELBANK_THEME_CSS__
         var qView = (params.get("view") || "chat").toLowerCase();
 
         setActiveModel(DEFAULT_MODEL);
+        var adminKeyIn = document.getElementById("admin-api-key-input");
+        if (adminKeyIn) adminKeyIn.value = getAdminKey();
         setTheme(qTheme === "dark" ? "dark" : "light", true);
         setLanguage(qLang === "en" ? "en" : "zh", true);
         setView(VALID_VIEWS.indexOf(qView) !== -1 ? qView : "chat", true);
@@ -4223,7 +4459,7 @@ __MODELBANK_THEME_CSS__
 
 def render_control_plane_html(
     default_model: str = "ModelBank/ModelBank-MB1-Ultra",
-    version: str = "1.0.2",
+    version: str = "1.0.3",
 ) -> str:
     """Render the complete zero-dependency single-file ModelBank Studio Web UI."""
     safe_model = html.escape(default_model, quote=True)

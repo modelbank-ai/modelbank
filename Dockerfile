@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="ModelBank" \
-      org.opencontainers.image.version="1.0.2" \
+      org.opencontainers.image.version="1.0.3" \
       org.opencontainers.image.description="ModelBank Engine & ModelBank Studio — Zero-dependency, crash-proof, 4-tier self-evolving LLM serving engine by ModelBank AI" \
       org.opencontainers.image.url="https://modelbank.ai" \
       org.opencontainers.image.source="https://github.com/modelbank-ai/modelbank" \
@@ -29,6 +29,6 @@ VOLUME ["/data"]
 EXPOSE 8088
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3)" || exit 1
+  CMD python3 -c "import os, urllib.request; port = os.environ.get('MODELBANK_PORT', '8088'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)" || exit 1
 
 ENTRYPOINT ["sh", "-c", "exec modelbank serve --host \"$MODELBANK_HOST\" --port \"$MODELBANK_PORT\" --backend \"$MODELBANK_BACKEND_URL\" --backend-model \"$MODELBANK_MODEL\" --data-dir \"$MODELBANK_DATA_DIR\" --ramdisk-dir \"$MODELBANK_RAMDISK_DIR\" --mode \"$MODELBANK_MODE\""]

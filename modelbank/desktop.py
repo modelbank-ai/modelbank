@@ -89,6 +89,46 @@ def get_default_profile_dir() -> Path:
     return profile
 
 
+def get_default_lock_path() -> Path:
+    return get_desktop_home() / "desktop.lock"
+
+
+def _write_desktop_lock(lock_path: Path, pid: int, url: str) -> None:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = lock_path.with_suffix(".lock.tmp")
+        payload = json.dumps({"pid": int(pid), "url": str(url)}, ensure_ascii=False).encode("utf-8")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.replace(str(tmp), str(lock_path))
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def _clear_desktop_lock(lock_path: Path, expected_pid: int) -> None:
+    try:
+        if not lock_path.is_file():
+            return
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and int(data.get("pid", -1)) == int(expected_pid):
+            lock_path.unlink()
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+
+
+def _profile_singleton_alive(profile_dir: Path) -> bool:
+    """Return True if Chromium's SingletonLock exists (uses lexists because macOS/Linux use symlink targets)."""
+    return os.path.lexists(str(profile_dir / "SingletonLock"))
+
+
 def get_default_data_dir() -> Path:
     data_dir = get_desktop_home() / "data"
     try:
@@ -174,11 +214,29 @@ def wait_for_health(
 
 
 def is_port_free(host: str, port: int) -> bool:
-    """Check whether (host, port) can be bound right now."""
+    """Check whether (host, port) can be bound without shadowing wildcard listeners."""
     bind_host = (host or DEFAULT_DESKTOP_HOST).strip()
     if bind_host.startswith("[") and bind_host.endswith("]"):
         bind_host = bind_host[1:-1]
     family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    probe_host = (
+        "127.0.0.1"
+        if bind_host in ("0.0.0.0", "")
+        else ("::1" if bind_host == "::" else bind_host)
+    )
+    probe_sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe_sock.settimeout(0.25)
+        if probe_sock.connect_ex((probe_host, int(port))) == 0:
+            return False
+    except OSError:
+        pass
+    finally:
+        try:
+            probe_sock.close()
+        except OSError:
+            pass
+
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         if os.name != "nt":
@@ -217,16 +275,23 @@ def resolve_desktop_port(
 ) -> Tuple[int, bool]:
     """Return (port, reused_existing).
 
-    If an existing ModelBank instance is already healthy on preferred_port, reuse it.
-    Otherwise return preferred_port if free, or the next free port in preferred_port..max_port.
+    Checks /health across the full preferred_port..max_port range (skipping free fallback
+    ports to stay fast) so Launch 2 reuses an existing fallback ModelBank server instead of
+    spawning duplicates. Otherwise returns the first free port in preferred_port..max_port.
     """
     check_health = health_fn or is_modelbank_healthy
     check_free = port_free_fn or is_port_free
     if check_health(host, preferred_port, 1.0):
         return int(preferred_port), True
+    first_free: Optional[int] = None
     for candidate in range(int(preferred_port), int(max_port) + 1):
         if check_free(host, candidate):
-            return candidate, False
+            if first_free is None:
+                first_free = candidate
+        elif candidate != int(preferred_port) and check_health(host, candidate, 0.5):
+            return int(candidate), True
+    if first_free is not None:
+        return int(first_free), False
     raise RuntimeError(
         f"No free TCP port available on {host} in range {preferred_port}..{max_port}"
     )
@@ -432,6 +497,9 @@ def _run_server_until_stopped(
 
         bound_host, bound_port = await engine.start()
         live_url = build_base_url(bound_host, bound_port)
+        lock_file = get_default_lock_path()
+        my_pid = os.getpid()
+        _write_desktop_lock(lock_file, my_pid, live_url)
         safe_log(
             f"ModelBank Engine v{__version__} listening on {live_url} "
             f"(backend={config.backend_base_url}, mode={config.notification_mode}, data_dir={config.data_dir})",
@@ -455,7 +523,7 @@ def _run_server_until_stopped(
                     log_path,
                 )
 
-            # Wait for SIGINT/SIGTERM, or exit cleanly if a dedicated standalone window closes after running >= 3s.
+            # Wait for SIGINT/SIGTERM, or exit cleanly when standalone window closes (including <3s exit without SingletonLock).
             watcher_stop = threading.Event()
             if window_proc is not None:
                 def _watch_window(proc: subprocess.Popen, started: float) -> None:
@@ -469,11 +537,17 @@ def _run_server_until_stopped(
                                     log_path=log_path,
                                 )
                                 loop.call_soon_threadsafe(stop_event.set)
-                            else:
+                            elif _profile_singleton_alive(profile_dir):
                                 safe_log(
-                                    f"Browser launcher exited quickly (rc={rc}, {elapsed:.1f}s); keeping server active.",
+                                    f"Browser launcher handed off to active window (rc={rc}, {elapsed:.1f}s); keeping server active.",
                                     log_path=log_path,
                                 )
+                            else:
+                                safe_log(
+                                    f"Studio window exited early with no SingletonLock (rc={rc}, {elapsed:.1f}s); stopping server.",
+                                    log_path=log_path,
+                                )
+                                loop.call_soon_threadsafe(stop_event.set)
                             return
                         watcher_stop.wait(0.5)
 
@@ -490,6 +564,7 @@ def _run_server_until_stopped(
                 watcher_stop.set()
             return 0
         finally:
+            _clear_desktop_lock(lock_file, my_pid)
             await engine.stop()
             safe_log("ModelBank Studio server stopped cleanly.", log_path=log_path)
 

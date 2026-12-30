@@ -47,6 +47,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence, Tup
 from .config import VALID_COLLABORATION_MODES, ModelBankConfig
 from .evolve_loop import VisualCritiqueHelper
 from .storage import DiskEvolveStore
+from .tool_guard import parse_xml_tool_calls
 from .web_guard import CrashProofWebGateway, WebEvidenceResult
 
 VALID_TASK_PROFILES = (
@@ -545,6 +546,32 @@ class MultiExpertCollaborator:
         return str(msg.get("content") or "")
 
     @staticmethod
+    def _has_tool_call(
+        resp_obj: Dict[str, Any],
+        draft_text: str,
+        tools: Optional[Any] = None,
+    ) -> bool:
+        """Return True if a draft carries structured tool_calls, XML/JSON <tool_call>, or a web_search call."""
+        choices = resp_obj.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, dict):
+                tcs = msg.get("tool_calls")
+                if isinstance(tcs, list) and len(tcs) > 0:
+                    return True
+                fn_call = msg.get("function_call")
+                if isinstance(fn_call, dict) and fn_call.get("name"):
+                    return True
+        if draft_text and (bool(tools) or "<tool_call>" in draft_text.lower()):
+            parsed_calls, _ = parse_xml_tool_calls(
+                draft_text,
+                tools=tools if isinstance(tools, list) else None,
+            )
+            if parsed_calls:
+                return True
+        return False
+
+    @staticmethod
     def _inject_role_prompt(
         messages: List[Dict[str, Any]],
         extra_system: str,
@@ -768,6 +795,25 @@ class MultiExpertCollaborator:
             )
             return resp_obj, node_id, web_results, report
 
+        # Preserve agent tool_calls / XML <tool_call> / web_search calls intact (zero prose Critic/Stage-3 overwrite)
+        if self._has_tool_call(draft_resp, draft_text, base_payload.get("tools")):
+            report = CollaborationReport(
+                enabled=False,
+                mode=mode,
+                profile=profile,
+                experts_invoked=experts_invoked + ["tool_call_passthrough"],
+                parallel_candidates=parallel_candidates,
+                consensus_agreed=consensus_agreed,
+                self_corrected=False,
+                verifier_checks=[],
+                critic_verdict="SKIPPED",
+                rounds=rounds,
+                web_citations_used=sum(len(w.snippets) for w in web_results),
+                fallback_used=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+            return draft_resp, served_node, web_results, report
+
         experts_invoked.append("deterministic_validator")
         if not det_ok:
             self.deterministic_failures_caught += 1
@@ -812,6 +858,8 @@ class MultiExpertCollaborator:
             )
 
             critic_payload = copy.deepcopy(base_payload)
+            for forbidden_k in ("tools", "tool_choice", "response_format"):
+                critic_payload.pop(forbidden_k, None)
             critic_payload["temperature"] = 0.0
             critic_payload["messages"] = [
                 {

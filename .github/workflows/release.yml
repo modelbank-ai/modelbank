@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.0.2)"
+        description: "Release tag to build and publish (e.g. v1.0.3)"
         required: true
         type: string
 
@@ -24,6 +24,9 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Determine tag and version
         id: meta
         shell: bash
@@ -40,6 +43,18 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "Resolved TAG=${TAG} VER=${VER}"
+
+      - name: Assert release tag matches modelbank.__version__
+        shell: bash
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          PKG_VER="$(python3 -c 'import re, pathlib; t=pathlib.Path("modelbank/__init__.py").read_text(encoding="utf-8"); print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", t).group(1))')"
+          echo "Tag version=${VER} | Package version=${PKG_VER}"
+          if [ "${VER}" != "${PKG_VER}" ]; then
+            echo "ERROR: Release tag (${VER}) does not match modelbank.__version__ (${PKG_VER})" >&2
+            exit 1
+          fi
 
   build-macos:
     name: Build macOS (arm64 .app / .dmg / .zip)
@@ -133,7 +148,7 @@ jobs:
           python -m pip install --upgrade pip pyinstaller pillow
           python -m pip install --no-deps .
 
-      - name: Build standalone ModelBank.exe and modelbank-cli.exe
+      - name: Build standalone ModelBank-Studio.exe and modelbank.exe
         shell: pwsh
         env:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
@@ -147,7 +162,7 @@ jobs:
             --onefile `
             --paths . `
             --collect-submodules modelbank `
-            --name ModelBank `
+            --name ModelBank-Studio `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
             scripts/desktop_entry.py
@@ -160,26 +175,26 @@ jobs:
             --onefile `
             --paths . `
             --collect-submodules modelbank `
-            --name modelbank-cli `
+            --name modelbank `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
             scripts/cli_entry.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          .\dist\modelbank-cli.exe version
+          .\dist\modelbank.exe version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\dist\modelbank-cli.exe doctor
+          .\dist\modelbank.exe doctor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           $StandaloneExe = "release-assets\ModelBank-$env:TAG-windows-x64.exe"
-          Copy-Item "dist\ModelBank.exe" $StandaloneExe -Force
+          Copy-Item "dist\ModelBank-Studio.exe" $StandaloneExe -Force
 
           $StageDir = "win-stage"
           if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
           New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
-          Copy-Item "dist\ModelBank.exe" "$StageDir\ModelBank.exe" -Force
-          Copy-Item "dist\modelbank-cli.exe" "$StageDir\modelbank-cli.exe" -Force
+          Copy-Item "dist\ModelBank-Studio.exe" "$StageDir\ModelBank-Studio.exe" -Force
+          Copy-Item "dist\modelbank.exe" "$StageDir\modelbank.exe" -Force
           Copy-Item "LICENSE" "$StageDir\LICENSE" -Force
           Copy-Item "README.md" "$StageDir\README.md" -Force
 
@@ -197,7 +212,7 @@ jobs:
   build-linux:
     name: Build Linux (x64 .tar.gz / .deb)
     needs: resolve-tag
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -281,6 +296,7 @@ jobs:
           Section: devel
           Priority: optional
           Architecture: amd64
+          Depends: libc6 (>= 2.35)
           Maintainer: ModelBank AI <modelbankai@gmail.com>
           Homepage: https://modelbank.ai
           Description: ModelBank Engine & ModelBank Studio
