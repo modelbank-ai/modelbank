@@ -1817,22 +1817,22 @@ __MODELBANK_THEME_CSS__
               <details id="skills-install-details" style="border-top:1px solid var(--border);padding-top:12px;">
                 <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);user-select:none;" data-i18n="skills_add_summary">+ 挂载自定义技能卡带 (LoRA / Harness)</summary>
                 <form id="skill-install-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;align-items:center;">
-                    <input id="sk-id-input" class="mb-input mb-input-mono" placeholder="skill_id (e.g. my-rust-pro)" required />
-                    <input id="sk-name-input" class="mb-input" placeholder="显示名称" />
-                    <select id="sk-fmt-input" class="mb-select mb-input-mono">
-                      <option value="harness">harness (Universal)</option>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;align-items:stretch;">
+                    <input id="sk-id-input" class="mb-input mb-input-mono" style="height:36px;" placeholder="skill_id (my-skill)" required />
+                    <input id="sk-name-input" class="mb-input" style="height:36px;" placeholder="显示名称" />
+                    <select id="sk-fmt-input" class="mb-select mb-input-mono" style="height:36px;white-space:nowrap;">
+                      <option value="harness">harness</option>
                       <option value="vllm_lora">vllm_lora</option>
                       <option value="gguf_lora">gguf_lora</option>
                       <option value="peft_dir">peft_dir</option>
                     </select>
-                    <input id="sk-ref-input" class="mb-input mb-input-mono" placeholder="LoRA 名 / .gguf 路径 / 留空" />
-                    <input id="sk-lora-id-input" class="mb-input mb-input-mono" type="number" min="0" max="1024" value="0" style="display:none;" placeholder="llama.cpp LoRA ID (0)" />
-                    <input id="sk-kw-input" class="mb-input" placeholder="触发关键词（逗号分隔）" />
+                    <input id="sk-ref-input" class="mb-input mb-input-mono" style="height:36px;" placeholder="LoRA 名 / 权重路径" />
+                    <input id="sk-lora-id-input" class="mb-input mb-input-mono" style="height:36px;display:none;" type="number" min="0" max="1024" value="0" placeholder="LoRA ID (0)" />
+                    <input id="sk-kw-input" class="mb-input" style="height:36px;" placeholder="关键词（逗号分隔）" />
                   </div>
                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                    <input id="sk-prompt-input" class="mb-input" style="flex:1;min-width:220px;" placeholder="可选：专精系统提示词" />
-                    <button type="submit" class="mb-btn mb-btn-primary mb-btn-sm" data-i18n="skills_install_btn">+ 插入卡带</button>
+                    <input id="sk-prompt-input" class="mb-input" style="flex:1;min-width:220px;height:36px;" placeholder="可选：专精系统提示词" />
+                    <button type="submit" class="mb-btn mb-btn-primary" style="height:36px;padding:0 14px;font-size:12.5px;" data-i18n="skills_install_btn">+ 插入卡带</button>
                   </div>
                 </form>
                 <div id="skill-form-msg" style="font-size:12px;color:var(--text-muted);margin-top:6px;"></div>
@@ -2688,8 +2688,8 @@ __MODELBANK_THEME_CSS__
           skills_removed_prefix: "已移除卡带：",
           skills_plugged_prefix: "卡带已热挂载：",
           skills_name_placeholder: "显示名称",
-          skills_ref_placeholder: "LoRA 名 / .gguf 路径 / 留空",
-          skills_kw_placeholder: "触发关键词（逗号分隔）",
+          skills_ref_placeholder: "LoRA 名 / 权重路径",
+          skills_kw_placeholder: "关键词（逗号分隔）",
           skills_prompt_placeholder: "可选：专精系统提示词",
           skills_path_required: "gguf_lora 与 peft_dir 必须填写本地权重路径",
           mic_unsupported: "可在「全模态专家」挂载本地语音 ASR 微专家以启用离线语音输入"
@@ -2879,8 +2879,8 @@ __MODELBANK_THEME_CSS__
           skills_removed_prefix: "Removed: ",
           skills_plugged_prefix: "Plugged in: ",
           skills_name_placeholder: "Display name",
-          skills_ref_placeholder: "LoRA name / .gguf path / blank",
-          skills_kw_placeholder: "Trigger keywords (comma-separated)",
+          skills_ref_placeholder: "LoRA / path",
+          skills_kw_placeholder: "Keywords (CSV)",
           skills_prompt_placeholder: "Optional: specialist system prompt",
           skills_path_required: "Local adapter path is required for gguf_lora and peft_dir",
           mic_unsupported: "Attach a local voice_asr worker in Omni Experts for offline voice input"
