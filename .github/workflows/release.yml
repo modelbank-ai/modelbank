@@ -58,7 +58,9 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller pillow
+        run: |
+          python -m pip install --upgrade pip pyinstaller pillow
+          python -m pip install --no-deps .
 
       - name: Build standalone ModelBank.app
         shell: bash
@@ -71,6 +73,8 @@ jobs:
             --clean \
             --windowed \
             --onedir \
+            --paths . \
+            --collect-submodules modelbank \
             --name ModelBank \
             --icon assets/icons/ModelBank.icns \
             --osx-bundle-identifier ai.modelbank.studio \
@@ -125,7 +129,9 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller pillow
+        run: |
+          python -m pip install --upgrade pip pyinstaller pillow
+          python -m pip install --no-deps .
 
       - name: Build standalone ModelBank.exe and modelbank-cli.exe
         shell: pwsh
@@ -133,28 +139,37 @@ jobs:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
           VER: ${{ needs.resolve-tag.outputs.version }}
         run: |
+          $ErrorActionPreference = "Stop"
           pyinstaller `
             --noconfirm `
             --clean `
             --noconsole `
             --onefile `
+            --paths . `
+            --collect-submodules modelbank `
             --name ModelBank `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
             scripts/desktop_entry.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           pyinstaller `
             --noconfirm `
             --clean `
             --console `
             --onefile `
+            --paths . `
+            --collect-submodules modelbank `
             --name modelbank-cli `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
             scripts/cli_entry.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           .\dist\modelbank-cli.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\modelbank-cli.exe doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           $StandaloneExe = "release-assets\ModelBank-$env:TAG-windows-x64.exe"
@@ -196,7 +211,9 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Install PyInstaller and Pillow
-        run: python -m pip install --upgrade pip pyinstaller pillow
+        run: |
+          python -m pip install --upgrade pip pyinstaller pillow
+          python -m pip install --no-deps .
 
       - name: Build standalone modelbank binary, tarball, and .deb package
         shell: bash
@@ -208,6 +225,8 @@ jobs:
             --noconfirm \
             --clean \
             --onefile \
+            --paths . \
+            --collect-submodules modelbank \
             --name modelbank \
             --add-data "assets/modelbank_theme.css:assets" \
             scripts/cli_entry.py
