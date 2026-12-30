@@ -20,11 +20,12 @@ Design invariants:
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
 import shutil
+import stat
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -117,6 +118,7 @@ class RamDiskHotCache:
         self.expirations: int = 0
         self.pressure_shrinks: int = 0
         self.hydrated_from_ramdisk: int = 0
+        self._ramdisk_files_tracked: set = set()
 
         self._init_ramdisk(self.requested_ramdisk_dir)
 
@@ -136,10 +138,32 @@ class RamDiskHotCache:
             return
 
         try:
-            candidate.mkdir(parents=True, exist_ok=True)
-            probe = candidate / f".modelbank_probe_{os.getpid()}_{threading.get_ident()}"
-            probe.write_bytes(b"ok")
-            probe.unlink()
+            if candidate.exists():
+                lst = os.lstat(str(candidate))
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                    raise OSError("ramdisk path must be a real directory, not a symlink")
+                if hasattr(os, "getuid") and lst.st_uid != os.getuid():
+                    raise OSError(f"ramdisk path owned by uid {lst.st_uid}, expected {os.getuid()}")
+                os.chmod(str(candidate), 0o700)
+            else:
+                candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(str(candidate), 0o700)
+
+            fd, tmp_probe = tempfile.mkstemp(dir=str(candidate), prefix=".mb_probe_", suffix=".tmp")
+            try:
+                os.write(fd, b"ok")
+            finally:
+                os.close(fd)
+            Path(tmp_probe).unlink()
+
+            # Remove any leftover .tmp files from prior crashed processes
+            for leftover in candidate.rglob("*.tmp"):
+                try:
+                    if not leftover.is_symlink() and leftover.is_file():
+                        leftover.unlink()
+                except OSError:
+                    pass
+
             self.ramdisk_path = candidate
             self.ramdisk_active = True
             self.mode = "tmpfs_ramdisk"
@@ -155,14 +179,22 @@ class RamDiskHotCache:
         if not self.ramdisk_active or self.ramdisk_path is None:
             return
         now = time.time()
+        max_envelope_bytes = self.max_bytes + 8192
         files = []
         try:
             for p in self.ramdisk_path.rglob("*.json"):
-                if p.is_file():
-                    try:
-                        files.append((p.stat().st_mtime, p))
-                    except OSError:
-                        pass
+                if p.is_symlink() or not p.is_file():
+                    continue
+                try:
+                    st = os.lstat(str(p))
+                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                        continue
+                    if st.st_size > max_envelope_bytes:
+                        self._safe_unlink(p)
+                        continue
+                    files.append((st.st_mtime, p))
+                except OSError:
+                    pass
         except OSError:
             return
 
@@ -171,6 +203,9 @@ class RamDiskHotCache:
         for _, fpath in files:
             try:
                 raw = json.loads(fpath.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    self._safe_unlink(fpath)
+                    continue
                 exp = float(raw.get("expires_at", 0.0))
                 if exp <= now:
                     self._safe_unlink(fpath)
@@ -179,12 +214,19 @@ class RamDiskHotCache:
                 key = str(raw.get("key") or "")
                 payload_json = str(raw.get("payload_json") or "")
                 if not key or not payload_json:
+                    self._safe_unlink(fpath)
                     continue
                 sz = len(payload_json.encode("utf-8"))
                 if sz > self.max_bytes:
                     self._safe_unlink(fpath)
                     continue
                 fk = self._make_full_key(ns, key)
+                prev = self._entries.pop(fk, None)
+                if prev is not None:
+                    self._current_bytes = max(0, self._current_bytes - prev.size_bytes)
+                    if prev.file_path is not None and prev.file_path != fpath:
+                        self._safe_unlink(prev.file_path)
+                        self._ramdisk_files_tracked.discard(str(prev.file_path))
                 entry = _RamCacheEntry(
                     full_key=fk,
                     namespace=ns,
@@ -198,6 +240,7 @@ class RamDiskHotCache:
                 )
                 self._entries[fk] = entry
                 self._current_bytes += sz
+                self._ramdisk_files_tracked.add(str(fpath))
                 self.hydrated_from_ramdisk += 1
             except Exception:
                 self._safe_unlink(fpath)
@@ -223,7 +266,13 @@ class RamDiskHotCache:
         safe_ns = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in namespace) or "default"
         digest = hashlib.sha256(f"{namespace}:{key}".encode("utf-8")).hexdigest()
         ns_dir = self.ramdisk_path / safe_ns
-        ns_dir.mkdir(parents=True, exist_ok=True)
+        if ns_dir.is_symlink():
+            return None
+        ns_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(str(ns_dir), 0o700)
+        except OSError:
+            pass
         return ns_dir / f"{digest}.json"
 
     def _write_ramdisk_blob(self, entry: _RamCacheEntry) -> None:
@@ -243,20 +292,36 @@ class RamDiskHotCache:
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        tmp = fpath.with_suffix(".tmp")
+        tmp_path: Optional[str] = None
         try:
-            tmp.write_bytes(blob)
-            os.replace(str(tmp), str(fpath))
+            fd, tmp_path = tempfile.mkstemp(dir=str(fpath.parent), suffix=".tmp")
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(blob)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp_path, str(fpath))
+            tmp_path = None
             entry.file_path = fpath
+            self._ramdisk_files_tracked.add(str(fpath))
         except OSError:
-            self._safe_unlink(tmp)
+            if tmp_path is not None:
+                self._safe_unlink(Path(tmp_path))
 
     def _remove_entry_locked(self, full_key: str, count_eviction: bool = False) -> bool:
         entry = self._entries.pop(full_key, None)
         if entry is None:
             return False
         self._current_bytes = max(0, self._current_bytes - entry.size_bytes)
-        self._safe_unlink(entry.file_path)
+        if entry.file_path is not None:
+            self._safe_unlink(entry.file_path)
+            self._ramdisk_files_tracked.discard(str(entry.file_path))
         if count_eviction:
             self.evictions += 1
         return True
@@ -314,14 +379,13 @@ class RamDiskHotCache:
             return 0
         payload_json = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         size_bytes = len(payload_json.encode("utf-8"))
-        if size_bytes > self.effective_max_bytes:
-            return 0
-
         now = time.time()
         expires_at = now + max(1, int(ttl_s))
         fk = self._make_full_key(namespace, key)
 
         with self._lock:
+            if self.effective_max_bytes <= 0 or size_bytes > self.effective_max_bytes:
+                return 0
             if fk in self._entries:
                 self._remove_entry_locked(fk, count_eviction=False)
 
@@ -389,12 +453,7 @@ class RamDiskHotCache:
         with self._lock:
             total_lookups = self.hits + self.misses
             hit_rate = round(self.hits / float(total_lookups), 4) if total_lookups > 0 else 0.0
-            ramdisk_files = 0
-            if self.ramdisk_active and self.ramdisk_path is not None and self.ramdisk_path.exists():
-                try:
-                    ramdisk_files = sum(1 for p in self.ramdisk_path.rglob("*.json") if p.is_file())
-                except OSError:
-                    ramdisk_files = 0
+            ramdisk_files = len(self._ramdisk_files_tracked) if self.ramdisk_active else 0
             return {
                 "mode": self.mode,
                 "ramdisk_active": self.ramdisk_active,

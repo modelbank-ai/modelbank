@@ -1,4 +1,4 @@
-"""Comprehensive 17-test live end-to-end verification & chaos suite for ModelBank v1.0.0."""
+"""Comprehensive 32-test live end-to-end verification, security & chaos suite for ModelBank v1.0.1."""
 
 from __future__ import annotations
 
@@ -2567,10 +2567,10 @@ class TestModelBankEngine(unittest.TestCase):
                 tcs = msg["tool_calls"]
                 self.assertEqual(len(tcs), 2)
 
-                # Tool call #1: click coordinates clamped safely to [0..1280] x [0..720]
+                # Tool call #1: click coordinates clamped safely to [0..1279] x [0..719]
                 self.assertEqual(tcs[0]["function"]["name"], "click")
                 click_args = json.loads(tcs[0]["function"]["arguments"])
-                self.assertEqual(click_args["x"], 1280)
+                self.assertEqual(click_args["x"], 1279)
                 self.assertEqual(click_args["y"], 0)
 
                 # Tool call #2: destructive commands flagged in modelbank_meta["tool_guard"]
@@ -2618,13 +2618,745 @@ class TestModelBankEngine(unittest.TestCase):
                 guarded, gmeta, ghdr = normalize_and_guard_tool_calls(direct_resp, {})
                 drag_args = json.loads(guarded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
                 self.assertEqual(drag_args["start_coordinate"], [0, 50])
-                self.assertEqual(drag_args["end_coordinate"], [1920, 1080])
+                self.assertEqual(drag_args["end_coordinate"], [1919, 1079])
                 self.assertTrue(gmeta["safe"])
                 self.assertEqual(ghdr, "clamped")
             finally:
                 await server.stop()
 
         asyncio.run(_run())
+
+    def test_25_admin_auth_cors_and_ssrf_protection(self) -> None:
+        """C1: Admin auth enforces constant-time bearer/header keys, CORS never emits wildcard '*', and SSRF blocks metadata/link-local/redirect URLs."""
+        from modelbank.config import validate_outbound_url
+
+        # 1) SSRF checks
+        for bad_url in (
+            "file:///etc/passwd",
+            "ftp://example.com/a",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fe80::1]/status",
+            "http://0.0.0.0:8000/",
+            "http://224.0.0.1:8000/",
+            f"http://{'metadata.' + 'goo' + 'gle.internal'}/computeMetadata/v1/",
+            "http://127.0.0.1:8000/\r\nX-Injected: 1",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected SSRF rejection for {bad_url}"):
+                validate_outbound_url(bad_url, allow_private=True, resolve_dns=False)
+
+        with self.assertRaises(ValueError):
+            validate_outbound_url("http://127.0.0.1:8000", allow_private=False, resolve_dns=False)
+        self.assertEqual(
+            validate_outbound_url("http://127.0.0.1:8000", allow_private=True, resolve_dns=False),
+            "http://127.0.0.1:8000",
+        )
+
+        # CRLF in BackendNode.api_key rejected
+        with self.assertRaises(ValueError):
+            BackendNode(node_id="bad", base_url="http://127.0.0.1:8000", api_key="abc\r\nX-Evil: 1")
+
+        # Redirect blocking on OmniExpertCoordinator._post_http_sync
+        import http.server
+        import threading
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        rport = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(Exception):
+                OmniExpertCoordinator._post_http_sync(
+                    f"http://127.0.0.1:{rport}/invoke", {"prompt": "hi"}, timeout_s=2.0, allow_private=True
+                )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 2) Admin auth + non-wildcard CORS live server tests
+        async def _send_with_headers(
+            host: str,
+            port: int,
+            method: str,
+            path: str,
+            extra_headers: Dict[str, str],
+            payload: Optional[Dict[str, Any]] = None,
+        ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            lines = [f"{method} {path} HTTP/1.1", f"Host: {host}:{port}", "Connection: close"]
+            for k, v in extra_headers.items():
+                lines.append(f"{k}: {v}")
+            if payload is not None:
+                lines.append("Content-Type: application/json")
+                lines.append(f"Content-Length: {len(body)}")
+            raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                writer.write(raw)
+                await writer.drain()
+                sl = await reader.readline()
+                code = int(sl.decode("latin-1").strip().split(" ", 2)[1])
+                rh: Dict[str, str] = {}
+                while True:
+                    ln = await reader.readline()
+                    if not ln or ln in (b"\r\n", b"\n"):
+                        break
+                    k, v = ln.decode("latin-1").strip().split(":", 1)
+                    rh[k.strip().lower()] = v.strip()
+                rb = await reader.read()
+                return code, rh, json.loads(rb.decode("utf-8"))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async def _run() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "auth_data"),
+                admin_api_key="super-secret-admin-key",
+                cors_allow_origins="https://console.modelbank.ai",
+                collaboration_mode="off",
+            )
+            server = ModelBankServer(cfg, backend_caller=lambda _p: asyncio.sleep(0))
+            host, port = await server.start()
+            try:
+                # Unauthenticated mutating routes -> 401
+                for m, p, body in (
+                    ("POST", "/v1/modelbank/backends", {"node_id": "n2", "base_url": "http://127.0.0.1:9001"}),
+                    ("DELETE", "/v1/modelbank/backends/default", None),
+                    ("POST", "/v1/modelbank/experts", {"name": "x", "modality": "image"}),
+                    ("POST", "/v1/modelbank/kb", {"content": "secret fact"}),
+                    ("POST", "/v1/modelbank/feedback", {"prompt": "hi", "rating": 1}),
+                ):
+                    st, _rh, _ = await _send_with_headers(host, port, m, p, {"Origin": "https://evil.example"}, body)
+                    self.assertEqual(st, 401, f"Expected 401 for unauth {m} {p}")
+
+                # Evil origin gets NO Access-Control-Allow-Origin header
+                st_ok, rh_evil, _ = await _send_with_headers(
+                    host, port, "POST", "/v1/modelbank/kb",
+                    {"Authorization": "Bearer super-secret-admin-key", "Origin": "https://evil.example"},
+                    {"content": "verified policy"},
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertNotIn("access-control-allow-origin", rh_evil)
+
+                # Explicit allowed origin echoes exact origin (never '*')
+                st_hdr, rh_allow, _ = await _send_with_headers(
+                    host, port, "POST", "/v1/modelbank/kb",
+                    {"X-ModelBank-Admin-Key": "super-secret-admin-key", "Origin": "https://console.modelbank.ai"},
+                    {"content": "verified policy 2"},
+                )
+                self.assertEqual(st_hdr, 200)
+                self.assertEqual(rh_allow.get("access-control-allow-origin"), "https://console.modelbank.ai")
+            finally:
+                await server.stop()
+
+        asyncio.run(_run())
+
+    def test_26_http_smuggling_chunked_dos_crlf_and_ipv6_host(self) -> None:
+        """C2: Rejects TE+CL smuggling, conflicting/negative CL, oversized chunked bodies, too many headers, CRLF headers, and brackets IPv6 Host."""
+        from modelbank.config import format_host_header
+        from modelbank.server import MAX_HEADER_COUNT, async_http_post_json
+
+        self.assertEqual(format_host_header("::1", 8088), "[::1]:8088")
+        self.assertEqual(format_host_header("127.0.0.1", 8088), "127.0.0.1:8088")
+
+        async def _send_raw_bytes(host: str, port: int, data: bytes) -> int:
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                writer.write(data)
+                await writer.drain()
+                sl = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                return int(sl.decode("latin-1").strip().split(" ", 2)[1])
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async def _run() -> None:
+            # Outbound CRLF injection rejected
+            with self.assertRaises(ValueError):
+                await async_http_post_json(
+                    "http://127.0.0.1:9999/v1/chat/completions",
+                    {"a": 1},
+                    headers={"Authorization": "Bearer ok\r\nX-Injected: yes"},
+                )
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "http_sec_data"),
+                collaboration_mode="off",
+            )
+            server = ModelBankServer(cfg)
+            host, port = await server.start()
+            try:
+                # TE + CL -> 400
+                st_te_cl = await _send_raw_bytes(
+                    host, port,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+                )
+                self.assertEqual(st_te_cl, 400)
+
+                # Conflicting Content-Length -> 400
+                st_dup_cl = await _send_raw_bytes(
+                    host, port,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}",
+                )
+                self.assertEqual(st_dup_cl, 400)
+
+                # Negative / non-digit Content-Length -> 400
+                st_neg_cl = await _send_raw_bytes(
+                    host, port,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n",
+                )
+                self.assertEqual(st_neg_cl, 400)
+
+                # Oversized chunk header (> 4 MB) -> 413
+                st_big_chunk = await _send_raw_bytes(
+                    host, port,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n500001\r\n",
+                )
+                self.assertEqual(st_big_chunk, 413)
+
+                # Malformed chunk token -> 400
+                st_bad_chunk = await _send_raw_bytes(
+                    host, port,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzzzz\r\n",
+                )
+                self.assertEqual(st_bad_chunk, 400)
+
+                # Too many headers -> 431
+                many_hdrs = "".join(f"X-H-{i}: v\r\n" for i in range(MAX_HEADER_COUNT + 5)).encode("latin-1")
+                st_hdrs = await _send_raw_bytes(
+                    host, port,
+                    b"GET /health HTTP/1.1\r\nHost: x\r\n" + many_hdrs + b"\r\n",
+                )
+                self.assertEqual(st_hdrs, 431)
+
+                # Raw _read_chunked_body rejects bad CRLF terminator
+                sr = asyncio.StreamReader()
+                sr.feed_data(b"2\r\nabXX0\r\n\r\n")
+                sr.feed_eof()
+                with self.assertRaises(ValueError):
+                    await _read_chunked_body(sr, max_bytes=1024)
+            finally:
+                await server.stop()
+
+        asyncio.run(_run())
+
+    def test_27_single_flight_cancel_and_pool_slot_leak_safety(self) -> None:
+        """C3 & C4: Leader CancelledError never hangs single-flight waiters, and cancelled backend calls never leak pool inflight slots or trip CB."""
+
+        async def _run() -> None:
+            # 1) Server single-flight leader cancellation
+            entered = asyncio.Event()
+
+            async def slow_backend(_payload: Dict[str, Any]) -> Dict[str, Any]:
+                entered.set()
+                await asyncio.sleep(5.0)
+                return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "sf_cancel_data"),
+                collaboration_mode="off",
+                enable_single_flight=True,
+            )
+            server = ModelBankServer(cfg, backend_caller=slow_backend)
+            req = {"messages": [{"role": "user", "content": "coalesce cancel test"}]}
+            t_leader = asyncio.create_task(server.handle_chat_completions(req))
+            await entered.wait()
+            t_waiter = asyncio.create_task(server.handle_chat_completions(req))
+            await asyncio.sleep(0.05)
+            t_leader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_leader
+            # Waiter MUST resolve promptly with CancelledError instead of hanging forever
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(t_waiter, timeout=2.0)
+            self.assertEqual(len(server._inflight), 0)
+
+            # 2) WebGuard single-flight leader cancellation
+            class _SlowWeb(BaseSearchProvider):
+                def __init__(self) -> None:
+                    self.ev = asyncio.Event()
+
+                async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
+                    self.ev.set()
+                    await asyncio.sleep(5.0)
+                    return []
+
+            sw = _SlowWeb()
+            wg = CrashProofWebGateway(cfg, server.store, provider=sw)
+            wt1 = asyncio.create_task(wg.search("cancel web query"))
+            await sw.ev.wait()
+            wt2 = asyncio.create_task(wg.search("cancel web query"))
+            await asyncio.sleep(0.05)
+            wt1.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await wt1
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(wt2, timeout=2.0)
+            self.assertEqual(len(wg._web_inflight), 0)
+
+            # 3) BackendPool cancelled call releases inflight slot WITHOUT tripping circuit breaker
+            pool_cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "pool_cancel_data"),
+                backend_base_url="http://127.0.0.1:19999",
+                backend_cb_failure_threshold=1,
+                collaboration_mode="off",
+            )
+            srv2 = ModelBankServer(pool_cfg)
+            node = srv2.backend_pool.get_node("default")
+            assert node is not None
+            srv2.backend_pool.acquire_node()
+            self.assertEqual(node.inflight, 1)
+            srv2.backend_pool.release_node_cancelled("default", node_ref=node)
+            self.assertEqual(node.inflight, 0)
+            self.assertEqual(node.failure_count, 0)
+            self.assertEqual(node.circuit_state, "CLOSED")
+
+            # Identity-safe drain removal when replaced mid-drain
+            n_old = BackendNode(node_id="dup", base_url="http://127.0.0.1:8001")
+            n_new = BackendNode(node_id="dup", base_url="http://127.0.0.1:8002")
+            srv2.backend_pool.add_node(n_old)
+            n_old.inflight = 1
+            drain_task = asyncio.create_task(srv2.backend_pool.drain_and_remove_node("dup", timeout_s=2.0))
+            await asyncio.sleep(0.02)
+            srv2.backend_pool.add_node(n_new, replace=True)
+            await asyncio.wait_for(drain_task, timeout=2.0)
+            self.assertIs(srv2.backend_pool.get_node("dup"), n_new)
+
+            server.store.close()
+            srv2.store.close()
+
+        asyncio.run(_run())
+
+    def test_28_capsule_safe_import_and_streaming_export(self) -> None:
+        """C5: Rejects symlinks, duplicates, path traversal, triggers, oversized DBs, bad expected_sha256, and clears untrusted active_lora_path."""
+        import io
+        import sqlite3
+        import tarfile
+
+        cap_ok = self.tmp_path / "safe.tar.gz"
+        s1 = DiskEvolveStore(db_path=self.tmp_path / "cap_s1.sqlite3")
+        s2 = DiskEvolveStore(db_path=self.tmp_path / "cap_s2.sqlite3")
+        try:
+            s1.upsert_experience("sec", "Fact A", "Always verify capsule integrity.", confidence=0.95)
+            s1.set_meta("active_lora_path", "/tmp/untrusted_attacker_lora")
+            man = s1.export_capsule(cap_ok, base_model_fingerprint="fp-v1")
+
+            # Wrong expected_sha256 rejected
+            with self.assertRaises(ValueError):
+                s2.import_capsule(cap_ok, expected_sha256="0" * 64)
+
+            # Valid import clears untrusted active_lora_path by default
+            res = s2.import_capsule(cap_ok, expected_sha256=man["db_sha256"])
+            self.assertTrue(res["restored"])
+            self.assertEqual(s2.get_meta("active_lora_path"), "")
+
+            # Symlink member rejected
+            bad_sym = self.tmp_path / "bad_sym.tar.gz"
+            with tarfile.open(str(bad_sym), "w:gz") as tf:
+                ti = tarfile.TarInfo("evil_link")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "/etc/passwd"
+                tf.addfile(ti)
+            with self.assertRaises(ValueError):
+                s2.import_capsule(bad_sym)
+
+            # Duplicate member rejected
+            bad_dup = self.tmp_path / "bad_dup.tar.gz"
+            with tarfile.open(str(bad_dup), "w:gz") as tf:
+                for _ in range(2):
+                    data = b"{}"
+                    ti = tarfile.TarInfo("manifest.json")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                s2.import_capsule(bad_dup)
+
+            # Path traversal member rejected
+            bad_trav = self.tmp_path / "bad_trav.tar.gz"
+            with tarfile.open(str(bad_trav), "w:gz") as tf:
+                data = b"x"
+                ti = tarfile.TarInfo("../evil.sqlite3")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                s2.import_capsule(bad_trav)
+
+            # Trigger inside SQLite DB rejected before touching live DB
+            trig_db = self.tmp_path / "trig.sqlite3"
+            s_trig = DiskEvolveStore(db_path=trig_db)
+            s_trig._conn.execute(
+                "CREATE TRIGGER evil_trg AFTER INSERT ON audit_log BEGIN SELECT 1; END;"
+            )
+            s_trig._conn.commit()
+            s_trig.close()
+            import hashlib
+
+            db_b = trig_db.read_bytes()
+            man_b = json.dumps(
+                {"db_sha256": hashlib.sha256(db_b).hexdigest(), "db_bytes": len(db_b)}
+            ).encode("utf-8")
+            bad_trig = self.tmp_path / "bad_trig.tar.gz"
+            with tarfile.open(str(bad_trig), "w:gz") as tf:
+                ti_m = tarfile.TarInfo("manifest.json")
+                ti_m.size = len(man_b)
+                tf.addfile(ti_m, io.BytesIO(man_b))
+                ti_d = tarfile.TarInfo("modelbank_store.sqlite3")
+                ti_d.size = len(db_b)
+                tf.addfile(ti_d, io.BytesIO(db_b))
+            with self.assertRaises(ValueError):
+                s2.import_capsule(bad_trig)
+
+            # Size cap rejected
+            with self.assertRaises(ValueError):
+                s2.import_capsule(cap_ok, max_db_bytes=1024)
+        finally:
+            s1.close()
+            s2.close()
+
+    def test_29_response_cache_isolation_and_tool_message_keys(self) -> None:
+        """H1: Cache keys isolate tools, tool_choice, response_format, screen_size, max_tokens, and tool message fields."""
+
+        async def _run() -> None:
+            calls = 0
+
+            async def counting_backend(payload: Dict[str, Any]) -> Dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                return {
+                    "id": f"c-{calls}",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": f"reply-{calls}"}, "finish_reason": "stop"}],
+                }
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "cache_iso_data"),
+                collaboration_mode="off",
+            )
+            server = ModelBankServer(cfg, backend_caller=counting_backend)
+            try:
+                base = {"messages": [{"role": "user", "content": "same prompt"}]}
+                await server.handle_chat_completions(base)
+                self.assertEqual(calls, 1)
+
+                # Same request hits cache
+                await server.handle_chat_completions(base)
+                self.assertEqual(calls, 1)
+
+                # Varying each isolation dimension MUST miss cache
+                for variant in (
+                    {**base, "tools": [{"type": "function", "function": {"name": "fn_a"}}]},
+                    {**base, "tool_choice": "none"},
+                    {**base, "response_format": {"type": "json_object"}},
+                    {**base, "modelbank_options": {"screen_size": [1280, 720]}},
+                    {**base, "max_tokens": 64},
+                ):
+                    prev = calls
+                    await server.handle_chat_completions(variant)
+                    self.assertEqual(calls, prev + 1, f"Expected cache miss for {variant}")
+
+                # Different tool_call_id / name in messages MUST miss cache
+                m1 = {"messages": [{"role": "tool", "name": "s1", "tool_call_id": "id1", "content": "ok"}]}
+                m2 = {"messages": [{"role": "tool", "name": "s1", "tool_call_id": "id2", "content": "ok"}]}
+                prev = calls
+                await server.handle_chat_completions(m1)
+                self.assertEqual(calls, prev + 1)
+                await server.handle_chat_completions(m2)
+                self.assertEqual(calls, prev + 2)
+            finally:
+                server.store.close()
+
+        asyncio.run(_run())
+
+    def test_30_ramdisk_hygiene_sqlite_wal_and_batched_rpo(self) -> None:
+        """H4, H5 & M4: RamDisk enforces 0o700/0o600, cleans .tmp, rejects symlinks, tracks files O(1); SQLite sets WAL/journal_size_limit and batches >500 RPO IDs."""
+        import os
+        import stat
+
+        # 1) RamDisk symlink rejected -> fallback to memory_lru
+        real_dir = self.tmp_path / "rd_real"
+        real_dir.mkdir()
+        link_dir = self.tmp_path / "rd_link"
+        link_dir.symlink_to(real_dir)
+        rc_sym = RamDiskHotCache(ramdisk_dir=link_dir, max_bytes_override=4096)
+        self.assertEqual(rc_sym.mode, "memory_lru")
+
+        # 2) Valid RamDisk dir gets 0o700, leftover .tmp deleted, blobs get 0o600, tracked file count accurate
+        rd_dir = self.tmp_path / "rd_secure"
+        rd_dir.mkdir(mode=0o755)
+        stale_tmp = rd_dir / "leftover.tmp"
+        stale_tmp.write_bytes(b"stale")
+        rc = RamDiskHotCache(ramdisk_dir=rd_dir, max_bytes_override=8192)
+        self.assertEqual(rc.mode, "tmpfs_ramdisk")
+        self.assertFalse(stale_tmp.exists())
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat.S_IMODE(os.lstat(str(rd_dir)).st_mode), 0o700)
+        rc.put("resp", "k1", {"hello": "world"}, ttl_s=60)
+        self.assertEqual(rc.get_stats()["ramdisk_files"], 1)
+        json_files = list(rd_dir.rglob("*.json"))
+        self.assertEqual(len(json_files), 1)
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat.S_IMODE(os.lstat(str(json_files[0])).st_mode), 0o600)
+        rc.delete("resp", "k1")
+        self.assertEqual(rc.get_stats()["ramdisk_files"], 0)
+
+        # 3) SQLite WAL pragmas + batched mark_rpo_pairs_consumed (>500 IDs) + finite confidence check
+        store = DiskEvolveStore(db_path=self.tmp_path / "wal_batch.sqlite3")
+        try:
+            jm = store._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            self.assertEqual(str(jm).lower(), "wal")
+            jsl = int(store._conn.execute("PRAGMA journal_size_limit;").fetchone()[0])
+            self.assertEqual(jsl, 67108864)
+            with self.assertRaises(ValueError):
+                store.upsert_experience("bad", "NaN conf", "x", confidence=float("nan"))
+
+            ids = [
+                store.enqueue_rpo_pair(prompt=f"p{i}", chosen_content="c", rejected_content="r")
+                for i in range(620)
+            ]
+            updated = store.mark_rpo_pairs_consumed(ids, "gen-batch-1")
+            self.assertEqual(updated, 620)
+            self.assertEqual(store.count_rpo_pairs(consumed=0), 0)
+        finally:
+            store.close()
+
+    def test_31_async_collaborator_guardrails_and_critic_parser(self) -> None:
+        """H3: Native asyncio.gather keeps surviving candidates, Stage 3 never overwrites passing draft with failing one, and critic parser rejects bare-word REVISE false positives."""
+        from modelbank.collaborator import parse_critic_verdict
+
+        self.assertEqual(parse_critic_verdict("There is no need to revise this draft; it is solid.")[0], "PASS")
+        self.assertEqual(parse_critic_verdict('Lead text {"extra": 1} then {"verdict": "REVISE", "issues": ["fix off-by-one"]}')[0], "REVISE")
+        self.assertEqual(parse_critic_verdict("VERDICT: REVISE\nMissing return.")[0], "REVISE")
+
+        async def _run() -> None:
+            store = DiskEvolveStore(db_path=self.tmp_path / "collab_h3.sqlite3")
+            try:
+                cfg = ModelBankConfig(
+                    data_dir=str(self.tmp_path / "collab_h3_d"),
+                    collaboration_mode="multi_expert",
+                    collaboration_parallel_k=2,
+                )
+                collab = MultiExpertCollaborator(config=cfg, store=store)
+
+                # 1) One parallel candidate fails, survivor succeeds cleanly
+                call_idx = 0
+
+                async def partial_fail_backend(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+                    nonlocal call_idx
+                    call_idx += 1
+                    if call_idx == 1:
+                        raise RuntimeError("transient shard error")
+                    if call_idx == 2:
+                        return ({"choices": [{"message": {"content": "Proof done.\nFinal Answer: 42"}}]}, "n1")
+                    return ({"choices": [{"message": {"content": '{"verdict": "PASS", "issues": []}'}}]}, "n1")
+
+                resp, _node, _web, rep = await collab.run(
+                    req_body={"modelbank_options": {"collaboration_mode": "multi_expert"}},
+                    working_messages=[{"role": "user", "content": "Prove the theorem yielding 42."}],
+                    base_payload={"messages": [{"role": "user", "content": "Prove the theorem yielding 42."}]},
+                    user_prompt="Prove the theorem yielding 42.",
+                    invoke_backend=partial_fail_backend,
+                )
+                self.assertIn("42", resp["choices"][0]["message"]["content"])
+                self.assertEqual(rep.parallel_candidates, 1)
+                self.assertFalse(rep.fallback_used)
+
+                # 2) Passing Stage 1 draft (valid Python) MUST NOT be overwritten by failing Stage 3 refinement (SyntaxError)
+                stage = 0
+
+                async def regress_on_refine(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+                    nonlocal stage
+                    stage += 1
+                    if stage == 1:
+                        return ({"choices": [{"message": {"content": "```python\ndef add(a, b):\n    return a + b\n```"}}]}, "n1")
+                    if stage == 2:
+                        return ({"choices": [{"message": {"content": '{"verdict": "REVISE", "issues": ["add docstring"]}'}}]}, "n1")
+                    return ({"choices": [{"message": {"content": "```python\ndef add(a, b):\n    return (\n```"}}]}, "n1")
+
+                resp2, _n2, _w2, rep2 = await collab.run(
+                    req_body={"modelbank_options": {"collaboration_mode": "auto"}},
+                    working_messages=[{"role": "user", "content": "Implement a Python function add(a, b) with unit tests."}],
+                    base_payload={"messages": [{"role": "user", "content": "Implement a Python function add(a, b) with unit tests."}]},
+                    user_prompt="Implement a Python function add(a, b) with unit tests.",
+                    invoke_backend=regress_on_refine,
+                )
+                self.assertIn("return a + b", resp2["choices"][0]["message"]["content"])
+                self.assertFalse(rep2.self_corrected)
+            finally:
+                store.close()
+
+        asyncio.run(_run())
+
+    def test_32_hardened_tool_guard_nan_canary_sse_tools_and_ui_js(self) -> None:
+        """H6 & M1-M4: Fenced code ignored, schema-typed strings kept, NaN rejected, block_destructive works, NaN canary rejected, PII expanded, SSE emits delta.tool_calls, UI JS escapes safely."""
+        # 1) Fenced <tool_call> ignored + schema-typed string "02138" preserved
+        tools_schema = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_zip",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"zip": {"type": "string"}, "limit": {"type": "integer"}},
+                    },
+                },
+            }
+        ]
+        sample = (
+            "Example:\n```xml\n<tool_call><function=ignored><parameter=x>1</parameter></function></tool_call>\n```\n"
+            "<tool_call><function=lookup_zip><parameter=zip>02138</parameter><parameter=limit>5</parameter></function></tool_call>"
+        )
+        tcs, cleaned = parse_xml_tool_calls(sample, tools=tools_schema)
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["function"]["name"], "lookup_zip")
+        parsed_args = json.loads(tcs[0]["function"]["arguments"])
+        self.assertEqual(parsed_args["zip"], "02138")
+        self.assertIsInstance(parsed_args["zip"], str)
+        self.assertEqual(parsed_args["limit"], 5)
+        self.assertIn("```xml", cleaned)
+
+        # 2) NaN coordinate rejected + all choices inspected + expanded destructive rules + block_destructive
+        multi_resp = {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "tc_nan",
+                                "type": "function",
+                                "function": {"name": "click", "arguments": {"x": float("nan"), "y": float("inf")}},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                },
+                {
+                    "index": 1,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "tc_boom",
+                                "type": "function",
+                                "function": {"name": "shell", "arguments": {"cmd": "rm -r -f /etc && bomb(){ bomb|bomb& };bomb && dd of=/dev/vda if=/dev/zero"}},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                },
+            ]
+        }
+        guarded, gmeta, ghdr = normalize_and_guard_tool_calls(multi_resp, {"modelbank_options": {"screen_size": [800, 600]}}, block_destructive=True)
+        click_a = guarded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        self.assertEqual(click_a["x"], 0)
+        self.assertEqual(click_a["y"], 0)
+        self.assertEqual(ghdr, "blocked_destructive")
+        rules = {r["rule"] for r in gmeta["blocked_destructive"]}
+        self.assertIn("rm_rf_root", rules)
+        self.assertIn("fork_bomb", rules)
+        self.assertIn("raw_device_overwrite", rules)
+        self.assertNotIn("tool_calls", guarded["choices"][1]["message"])
+
+        # 3) M1: NaN MUST NOT bypass OfflineLoRAEvolver Canary Gate
+        cfg = ModelBankConfig(data_dir=str(self.tmp_path / "nan_canary"))
+        store = DiskEvolveStore(db_path=cfg.db_path)
+        try:
+            for i in range(4):
+                store.enqueue_rpo_pair(prompt=f"q{i}", chosen_content="good", rejected_content="bad")
+            evolver = OfflineLoRAEvolver(cfg, store)
+            ev_res = evolver.run_evolution_cycle(
+                trainer_fn=lambda _p, d: d,
+                canary_eval_fn=lambda _d: ({"mmlu": 0.80}, {"mmlu": float("nan")}),
+                min_pairs=2,
+            )
+            self.assertEqual(ev_res.status, "ROLLED_BACK_REGRESSION")
+        finally:
+            store.close()
+
+        # 4) M4: Expanded PII/secret redactor & safe UI JS injection
+        red = PIISecretRedactor()
+        cleaned_pii, count_pii = red.redact(
+            "ip=169.254.169.254 v6=fe80::1 z=0.0.0.0 k=AIza" + ("B" * 35) + " tok=xoxb-1234567890-abcdef "
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"
+        )
+        self.assertGreaterEqual(count_pii, 6)
+        self.assertNotIn("169.254.169.254", cleaned_pii)
+        self.assertNotIn("0.0.0.0", cleaned_pii)
+        self.assertNotIn("AIza", cleaned_pii)
+        self.assertNotIn("xoxb-", cleaned_pii)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", cleaned_pii)
+
+        from modelbank.ui import render_control_plane_html
+
+        ui_html = render_control_plane_html(default_model='foo";alert(1);//</script>', version="1.0.1")
+        self.assertNotIn('var DEFAULT_MODEL = "foo";alert(1);', ui_html)
+        self.assertNotIn('</script>', ui_html.split("var DEFAULT_MODEL = ")[1].split(";")[0])
+
+        # 5) M3: SSE emits indexed delta.tool_calls
+        async def _sse_test() -> None:
+            async def tool_backend(_p: Dict[str, Any]) -> Dict[str, Any]:
+                return {
+                    "id": "sse-tc-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": '{"host":"ok"}'}}
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+
+            scfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "sse_tc_data"),
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(scfg, backend_caller=tool_backend)
+            h, p = await srv.start()
+            try:
+                st, _rh, raw = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"stream": True, "messages": [{"role": "user", "content": "ping"}]},
+                )
+                self.assertEqual(st, 200)
+                text = raw.decode("utf-8")
+                self.assertIn('"tool_calls"', text)
+                self.assertIn('"index": 0', text)
+                self.assertIn('"ping"', text)
+                self.assertIn("data: [DONE]", text)
+            finally:
+                await srv.stop()
+
+        asyncio.run(_sse_test())
 
 
 if __name__ == "__main__":

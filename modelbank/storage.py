@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -19,6 +20,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .ram_cache import RamDiskHotCache
+
+_MAX_CAPSULE_MANIFEST_BYTES = 1 * 1024 * 1024
+_DEFAULT_MAX_CAPSULE_DB_BYTES = 512 * 1024 * 1024
+_MAX_AUDIT_LOG_ROWS = 10_000
+_AUDIT_PRUNE_INTERVAL = 500
+_REQUIRED_CAPSULE_TABLES = frozenset(
+    {
+        "store_meta",
+        "response_cache",
+        "web_evidence_cache",
+        "experience_bank",
+        "rpo_preference_queue",
+        "bandit_policy",
+        "audit_log",
+    }
+)
 
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -119,6 +136,7 @@ class DiskEvolveStore:
         disk_usage_probe: Optional[Any] = None,
         ram_usage_probe: Optional[Any] = None,
         ram_cache: Optional[RamDiskHotCache] = None,
+        max_capsule_db_bytes: int = _DEFAULT_MAX_CAPSULE_DB_BYTES,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +145,7 @@ class DiskEvolveStore:
             if max_disk_cache_bytes_override is not None
             else max(1024, int(max_disk_cache_mb * 1024 * 1024))
         )
+        self.max_capsule_db_bytes = max(1024, int(max_capsule_db_bytes))
         self.default_response_ttl_s = int(default_response_ttl_s)
         self.default_web_ttl_s = int(default_web_ttl_s)
         self.min_free_disk_pct = max(0.0, min(95.0, float(min_free_disk_pct)))
@@ -134,9 +153,12 @@ class DiskEvolveStore:
         self.min_free_ram_pct = max(0.0, min(95.0, float(min_free_ram_pct)))
         self._disk_usage_probe = disk_usage_probe
         self._ram_usage_probe = ram_usage_probe
-        self._probe_cache_ts: float = 0.0
+        self._probe_lock = threading.Lock()
+        self._probe_disk_ts: float = 0.0
+        self._probe_ram_ts: float = 0.0
         self._probe_cache_disk: Tuple[float, float] = (100.0, 1000.0)
         self._probe_cache_ram: float = 100.0
+        self._audit_inserts_since_prune: int = 0
         self.ram_cache: Optional[RamDiskHotCache] = ram_cache
         self.disk_growth_frozen: bool = False
         self.ram_pressure_active: bool = False
@@ -161,11 +183,13 @@ class DiskEvolveStore:
     def _configure_pragmas(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
+            # Set busy_timeout FIRST so journal_mode=WAL never fails immediately under contention
+            cur.execute("PRAGMA busy_timeout=30000;")
             cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA journal_size_limit=67108864;")
             cur.execute("PRAGMA synchronous=NORMAL;")
             cur.execute("PRAGMA cache_size=-64000;")
             cur.execute("PRAGMA temp_store=MEMORY;")
-            cur.execute("PRAGMA busy_timeout=30000;")
             cur.execute("PRAGMA foreign_keys=ON;")
             self._conn.commit()
 
@@ -342,6 +366,28 @@ class DiskEvolveStore:
             )
             self._conn.commit()
 
+    def increment_meta_counter(self, key: str) -> int:
+        """Atomically increment an integer store_meta counter under self._lock."""
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM store_meta WHERE key = ?", (key,)
+                ).fetchone()
+                try:
+                    nxt = (int(row["value"]) if row is not None else 0) + 1
+                except ValueError:
+                    nxt = 1
+                self._conn.execute(
+                    "INSERT INTO store_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, str(nxt)),
+                )
+                self._conn.commit()
+                return nxt
+            except Exception:
+                self._conn.rollback()
+                raise
+
     def get_kb_version(self) -> int:
         try:
             return int(self.get_meta("kb_version", "1"))
@@ -369,8 +415,11 @@ class DiskEvolveStore:
         effort: str,
         kb_version: int,
         model: str = "",
+        extra_salt: str = "",
     ) -> str:
         payload = f"{normalize_text(normalized_prompt)}||{effort.strip().lower()}||{int(kb_version)}||{model.strip()}"
+        if extra_salt:
+            payload += f"||{extra_salt}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_response_cache_with_tier(
@@ -429,44 +478,53 @@ class DiskEvolveStore:
         size_bytes = len(raw_json.encode("utf-8"))
         preview = (prompt_preview or "")[:240]
 
+        headroom = self.check_resource_watermarks()
+        do_wal_truncate = False
         with self._lock:
-            # Enforce host SSD & RAM auto-reservation watermarks BEFORE growing cache
-            headroom = self.check_resource_watermarks()
-            if headroom["disk_growth_frozen"]:
-                self._emergency_evict_locked(now, target_ratio=0.75)
-                self._conn.commit()
-                return 0
+            try:
+                if headroom["disk_growth_frozen"]:
+                    self._emergency_evict_locked(now, target_ratio=0.75)
+                    self._conn.commit()
+                    do_wal_truncate = True
+                    size_bytes = 0
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO response_cache(
+                            cache_key, prompt_preview, effort, kb_version,
+                            response_json, hits, bytes, created_at, expires_at, last_accessed
+                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                        ON CONFLICT(cache_key) DO UPDATE SET
+                            prompt_preview = excluded.prompt_preview,
+                            effort = excluded.effort,
+                            kb_version = excluded.kb_version,
+                            response_json = excluded.response_json,
+                            bytes = excluded.bytes,
+                            created_at = excluded.created_at,
+                            expires_at = excluded.expires_at,
+                            last_accessed = excluded.last_accessed
+                        """,
+                        (
+                            cache_key,
+                            preview,
+                            effort,
+                            int(kb_version),
+                            raw_json,
+                            size_bytes,
+                            now,
+                            expires_at,
+                            now,
+                        ),
+                    )
+                    self._evict_disk_cache_locked(now)
+                    self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
-            self._conn.execute(
-                """
-                INSERT INTO response_cache(
-                    cache_key, prompt_preview, effort, kb_version,
-                    response_json, hits, bytes, created_at, expires_at, last_accessed
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    prompt_preview = excluded.prompt_preview,
-                    effort = excluded.effort,
-                    kb_version = excluded.kb_version,
-                    response_json = excluded.response_json,
-                    bytes = excluded.bytes,
-                    created_at = excluded.created_at,
-                    expires_at = excluded.expires_at,
-                    last_accessed = excluded.last_accessed
-                """,
-                (
-                    cache_key,
-                    preview,
-                    effort,
-                    int(kb_version),
-                    raw_json,
-                    size_bytes,
-                    now,
-                    expires_at,
-                    now,
-                ),
-            )
-            self._evict_disk_cache_locked(now)
-            self._conn.commit()
+        if do_wal_truncate:
+            self._checkpoint_wal_truncate()
+            return 0
 
         # Populate Tier-0 RAMDisk hot cache (write-through AFTER durable NVMe commit; respects pressure cap)
         if self.ram_cache is not None:
@@ -557,52 +615,61 @@ class DiskEvolveStore:
                 parts.append(str(s.get("content") or ""))
         evidence_text = " ".join(p for p in parts if p)[:8000]
 
+        headroom = self.check_resource_watermarks()
+        do_wal_truncate = False
         with self._lock:
-            headroom = self.check_resource_watermarks()
-            if headroom["disk_growth_frozen"]:
-                self._emergency_evict_locked(now, target_ratio=0.75)
-                self._conn.commit()
-                return ""
+            try:
+                if headroom["disk_growth_frozen"]:
+                    self._emergency_evict_locked(now, target_ratio=0.75)
+                    self._conn.commit()
+                    do_wal_truncate = True
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO web_evidence_cache(
+                            query_hash, normalized_query, evidence_json, evidence_text,
+                            trust_score, bytes, fetched_at, expires_at, hits, last_accessed
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        ON CONFLICT(query_hash) DO UPDATE SET
+                            normalized_query = excluded.normalized_query,
+                            evidence_json = excluded.evidence_json,
+                            evidence_text = excluded.evidence_text,
+                            trust_score = excluded.trust_score,
+                            bytes = excluded.bytes,
+                            fetched_at = excluded.fetched_at,
+                            expires_at = excluded.expires_at,
+                            last_accessed = excluded.last_accessed
+                        """,
+                        (
+                            qh,
+                            norm,
+                            raw_json,
+                            evidence_text,
+                            float(trust_score),
+                            size_bytes,
+                            now,
+                            expires_at,
+                            now,
+                        ),
+                    )
+                    if self.fts5_enabled:
+                        self._conn.execute(
+                            "DELETE FROM web_evidence_fts WHERE query_hash = ?", (qh,)
+                        )
+                        self._conn.execute(
+                            "INSERT INTO web_evidence_fts(query_hash, normalized_query, evidence_text) "
+                            "VALUES (?, ?, ?)",
+                            (qh, norm, evidence_text),
+                        )
+                    self._evict_disk_cache_locked(now)
+                    self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
-            self._conn.execute(
-                """
-                INSERT INTO web_evidence_cache(
-                    query_hash, normalized_query, evidence_json, evidence_text,
-                    trust_score, bytes, fetched_at, expires_at, hits, last_accessed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(query_hash) DO UPDATE SET
-                    normalized_query = excluded.normalized_query,
-                    evidence_json = excluded.evidence_json,
-                    evidence_text = excluded.evidence_text,
-                    trust_score = excluded.trust_score,
-                    bytes = excluded.bytes,
-                    fetched_at = excluded.fetched_at,
-                    expires_at = excluded.expires_at,
-                    last_accessed = excluded.last_accessed
-                """,
-                (
-                    qh,
-                    norm,
-                    raw_json,
-                    evidence_text,
-                    float(trust_score),
-                    size_bytes,
-                    now,
-                    expires_at,
-                    now,
-                ),
-            )
-            if self.fts5_enabled:
-                self._conn.execute(
-                    "DELETE FROM web_evidence_fts WHERE query_hash = ?", (qh,)
-                )
-                self._conn.execute(
-                    "INSERT INTO web_evidence_fts(query_hash, normalized_query, evidence_text) "
-                    "VALUES (?, ?, ?)",
-                    (qh, norm, evidence_text),
-                )
-            self._evict_disk_cache_locked(now)
-            self._conn.commit()
+        if do_wal_truncate:
+            self._checkpoint_wal_truncate()
+            return ""
 
         # Populate Tier-0 RAMDisk hot cache after durable NVMe write (respects pressure cap)
         if self.ram_cache is not None:
@@ -799,74 +866,81 @@ class DiskEvolveStore:
         cnt = (content or "").strip()
         kw = (keywords or "").strip()
         src = (source or "admin_kb").strip()
-        conf = max(0.0, min(1.0, float(confidence)))
+        raw_conf = float(confidence)
+        if not math.isfinite(raw_conf):
+            raise ValueError("confidence must be finite")
+        conf = max(0.0, min(1.0, raw_conf))
 
         with self._lock:
-            existing = self._conn.execute(
-                """
-                SELECT id, version FROM experience_bank
-                WHERE category = ? AND title = ? AND superseded_by IS NULL
-                ORDER BY id DESC LIMIT 1
-                """,
-                (cat, ttl),
-            ).fetchone()
-
-            if existing is not None and not supersede_existing:
-                exp_id = int(existing["id"])
-                self._conn.execute(
+            try:
+                existing = self._conn.execute(
                     """
-                    UPDATE experience_bank
-                    SET content = ?, keywords = ?, source = ?, confidence = ?, updated_at = ?
-                    WHERE id = ?
+                    SELECT id, version FROM experience_bank
+                    WHERE category = ? AND title = ? AND superseded_by IS NULL
+                    ORDER BY id DESC LIMIT 1
                     """,
-                    (cnt, kw, src, conf, now, exp_id),
-                )
-                if self.fts5_enabled:
+                    (cat, ttl),
+                ).fetchone()
+
+                if existing is not None and not supersede_existing:
+                    exp_id = int(existing["id"])
                     self._conn.execute(
-                        "DELETE FROM experience_bank_fts WHERE exp_id = ?", (exp_id,)
+                        """
+                        UPDATE experience_bank
+                        SET content = ?, keywords = ?, source = ?, confidence = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (cnt, kw, src, conf, now, exp_id),
                     )
+                    if self.fts5_enabled:
+                        self._conn.execute(
+                            "DELETE FROM experience_bank_fts WHERE exp_id = ?", (exp_id,)
+                        )
+                        self._conn.execute(
+                            "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (exp_id, cat, ttl, cnt, kw),
+                        )
+                    self._bump_kb_version_locked()
+                    self._conn.commit()
+                    return exp_id
+
+                next_version = (int(existing["version"]) + 1) if existing is not None else 1
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO experience_bank(
+                        category, title, content, keywords, source,
+                        confidence, version, superseded_by, created_at, updated_at, hit_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)
+                    """,
+                    (cat, ttl, cnt, kw, src, conf, next_version, now, now),
+                )
+                new_id = int(cur.lastrowid)
+
+                if existing is not None:
+                    old_id = int(existing["id"])
+                    self._conn.execute(
+                        "UPDATE experience_bank SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                        (new_id, now, old_id),
+                    )
+                    if self.fts5_enabled:
+                        self._conn.execute(
+                            "DELETE FROM experience_bank_fts WHERE exp_id = ?", (old_id,)
+                        )
+
+                if self.fts5_enabled:
                     self._conn.execute(
                         "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
                         "VALUES (?, ?, ?, ?, ?)",
-                        (exp_id, cat, ttl, cnt, kw),
+                        (new_id, cat, ttl, cnt, kw),
                     )
+
                 self._bump_kb_version_locked()
                 self._conn.commit()
-                return exp_id
-
-            next_version = (int(existing["version"]) + 1) if existing is not None else 1
-            cur = self._conn.execute(
-                """
-                INSERT INTO experience_bank(
-                    category, title, content, keywords, source,
-                    confidence, version, superseded_by, created_at, updated_at, hit_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)
-                """,
-                (cat, ttl, cnt, kw, src, conf, next_version, now, now),
-            )
-            new_id = int(cur.lastrowid)
-
-            if existing is not None:
-                old_id = int(existing["id"])
-                self._conn.execute(
-                    "UPDATE experience_bank SET superseded_by = ?, updated_at = ? WHERE id = ?",
-                    (new_id, now, old_id),
-                )
-                if self.fts5_enabled:
-                    self._conn.execute(
-                        "DELETE FROM experience_bank_fts WHERE exp_id = ?", (old_id,)
-                    )
-
-            if self.fts5_enabled:
-                self._conn.execute(
-                    "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (new_id, cat, ttl, cnt, kw),
-                )
-
-            self._bump_kb_version_locked()
-            self._conn.commit()
-            return new_id
+                return new_id
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def supersede_experience(
         self,
@@ -879,54 +953,60 @@ class DiskEvolveStore:
     ) -> int:
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM experience_bank WHERE id = ?", (int(old_id),)
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Experience id={old_id} not found")
-            new_title = title if title is not None else str(row["title"])
-            new_kw = keywords if keywords is not None else str(row["keywords"])
-            new_src = source if source is not None else str(row["source"])
-            new_conf = (
-                float(confidence) if confidence is not None else float(row["confidence"])
-            )
-            next_ver = int(row["version"]) + 1
-            cur = self._conn.execute(
-                """
-                INSERT INTO experience_bank(
-                    category, title, content, keywords, source,
-                    confidence, version, superseded_by, created_at, updated_at, hit_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)
-                """,
-                (
-                    row["category"],
-                    new_title,
-                    new_content.strip(),
-                    new_kw,
-                    new_src,
-                    max(0.0, min(1.0, new_conf)),
-                    next_ver,
-                    now,
-                    now,
-                ),
-            )
-            new_id = int(cur.lastrowid)
-            self._conn.execute(
-                "UPDATE experience_bank SET superseded_by = ?, updated_at = ? WHERE id = ?",
-                (new_id, now, int(old_id)),
-            )
-            if self.fts5_enabled:
-                self._conn.execute(
-                    "DELETE FROM experience_bank_fts WHERE exp_id = ?", (int(old_id),)
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM experience_bank WHERE id = ?", (int(old_id),)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Experience id={old_id} not found")
+                new_title = title if title is not None else str(row["title"])
+                new_kw = keywords if keywords is not None else str(row["keywords"])
+                new_src = source if source is not None else str(row["source"])
+                new_conf = (
+                    float(confidence) if confidence is not None else float(row["confidence"])
                 )
-                self._conn.execute(
-                    "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (new_id, row["category"], new_title, new_content.strip(), new_kw),
+                if not math.isfinite(new_conf):
+                    raise ValueError("confidence must be finite")
+                next_ver = int(row["version"]) + 1
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO experience_bank(
+                        category, title, content, keywords, source,
+                        confidence, version, superseded_by, created_at, updated_at, hit_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)
+                    """,
+                    (
+                        row["category"],
+                        new_title,
+                        new_content.strip(),
+                        new_kw,
+                        new_src,
+                        max(0.0, min(1.0, new_conf)),
+                        next_ver,
+                        now,
+                        now,
+                    ),
                 )
-            self._bump_kb_version_locked()
-            self._conn.commit()
-            return new_id
+                new_id = int(cur.lastrowid)
+                self._conn.execute(
+                    "UPDATE experience_bank SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                    (new_id, now, int(old_id)),
+                )
+                if self.fts5_enabled:
+                    self._conn.execute(
+                        "DELETE FROM experience_bank_fts WHERE exp_id = ?", (int(old_id),)
+                    )
+                    self._conn.execute(
+                        "INSERT INTO experience_bank_fts(exp_id, category, title, content, keywords) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (new_id, row["category"], new_title, new_content.strip(), new_kw),
+                    )
+                self._bump_kb_version_locked()
+                self._conn.commit()
+                return new_id
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def get_experience(self, exp_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1101,15 +1181,25 @@ class DiskEvolveStore:
     ) -> int:
         if not pair_ids:
             return 0
+        ids = [int(pid) for pid in pair_ids]
+        total_updated = 0
+        batch_size = 500
         with self._lock:
-            placeholders = ",".join("?" for _ in pair_ids)
-            cur = self._conn.execute(
-                f"UPDATE rpo_preference_queue SET consumed = 1, consumed_by_generation = ? "
-                f"WHERE id IN ({placeholders})",
-                [generation] + [int(pid) for pid in pair_ids],
-            )
-            self._conn.commit()
-            return max(0, cur.rowcount)
+            try:
+                for start in range(0, len(ids), batch_size):
+                    chunk = ids[start : start + batch_size]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = self._conn.execute(
+                        f"UPDATE rpo_preference_queue SET consumed = 1, consumed_by_generation = ? "
+                        f"WHERE id IN ({placeholders})",
+                        [generation] + chunk,
+                    )
+                    total_updated += max(0, cur.rowcount)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return total_updated
 
     def count_rpo_pairs(self, consumed: Optional[int] = 0) -> int:
         with self._lock:
@@ -1149,45 +1239,51 @@ class DiskEvolveStore:
         reward: float,
         latency_ms: float = 0.0,
     ) -> Dict[str, Any]:
+        rew_f = float(reward)
+        lat_f = float(latency_ms)
+        if not math.isfinite(rew_f) or not math.isfinite(lat_f):
+            raise ValueError("reward and latency_ms must be finite")
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT pulls, reward_sum, avg_latency_ms FROM bandit_policy "
-                "WHERE context_bucket = ? AND arm_id = ?",
-                (context_bucket, arm_id),
-            ).fetchone()
-            if row is None:
-                pulls = 1
-                reward_sum = float(reward)
-                avg_lat = max(0.0, float(latency_ms))
-            else:
-                pulls = int(row["pulls"]) + 1
-                reward_sum = float(row["reward_sum"]) + float(reward)
-                prev_avg = float(row["avg_latency_ms"])
-                avg_lat = (
-                    prev_avg + (max(0.0, float(latency_ms)) - prev_avg) / float(pulls)
+            try:
+                row = self._conn.execute(
+                    "SELECT pulls, reward_sum, avg_latency_ms FROM bandit_policy "
+                    "WHERE context_bucket = ? AND arm_id = ?",
+                    (context_bucket, arm_id),
+                ).fetchone()
+                if row is None:
+                    pulls = 1
+                    reward_sum = rew_f
+                    avg_lat = max(0.0, lat_f)
+                else:
+                    pulls = int(row["pulls"]) + 1
+                    reward_sum = float(row["reward_sum"]) + rew_f
+                    prev_avg = float(row["avg_latency_ms"])
+                    avg_lat = prev_avg + (max(0.0, lat_f) - prev_avg) / float(pulls)
+                self._conn.execute(
+                    """
+                    INSERT INTO bandit_policy(context_bucket, arm_id, pulls, reward_sum, avg_latency_ms, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(context_bucket, arm_id) DO UPDATE SET
+                        pulls = excluded.pulls,
+                        reward_sum = excluded.reward_sum,
+                        avg_latency_ms = excluded.avg_latency_ms,
+                        updated_at = excluded.updated_at
+                    """,
+                    (context_bucket, arm_id, pulls, reward_sum, avg_lat, now),
                 )
-            self._conn.execute(
-                """
-                INSERT INTO bandit_policy(context_bucket, arm_id, pulls, reward_sum, avg_latency_ms, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(context_bucket, arm_id) DO UPDATE SET
-                    pulls = excluded.pulls,
-                    reward_sum = excluded.reward_sum,
-                    avg_latency_ms = excluded.avg_latency_ms,
-                    updated_at = excluded.updated_at
-                """,
-                (context_bucket, arm_id, pulls, reward_sum, avg_lat, now),
-            )
-            self._conn.commit()
-            return {
-                "context_bucket": context_bucket,
-                "arm_id": arm_id,
-                "pulls": pulls,
-                "reward_sum": reward_sum,
-                "mean_reward": reward_sum / float(pulls),
-                "avg_latency_ms": avg_lat,
-            }
+                self._conn.commit()
+                return {
+                    "context_bucket": context_bucket,
+                    "arm_id": arm_id,
+                    "pulls": pulls,
+                    "reward_sum": reward_sum,
+                    "mean_reward": reward_sum / float(pulls),
+                    "avg_latency_ms": avg_lat,
+                }
+            except Exception:
+                self._conn.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # Compliance & Evolution Audit Log
@@ -1196,12 +1292,25 @@ class DiskEvolveStore:
         now = time.time()
         payload = json.dumps(details or {}, ensure_ascii=False, separators=(",", ":"))
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO audit_log(event_type, details_json, created_at) VALUES (?, ?, ?)",
-                (event_type, payload, now),
-            )
-            self._conn.commit()
-            return int(cur.lastrowid)
+            try:
+                cur = self._conn.execute(
+                    "INSERT INTO audit_log(event_type, details_json, created_at) VALUES (?, ?, ?)",
+                    (event_type, payload, now),
+                )
+                self._audit_inserts_since_prune += 1
+                if self._audit_inserts_since_prune >= _AUDIT_PRUNE_INTERVAL:
+                    self._audit_inserts_since_prune = 0
+                    self._conn.execute(
+                        "DELETE FROM audit_log WHERE id NOT IN ("
+                        "SELECT id FROM audit_log ORDER BY id DESC LIMIT ?"
+                        ")",
+                        (_MAX_AUDIT_LOG_ROWS,),
+                    )
+                self._conn.commit()
+                return int(cur.lastrowid)
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def get_audit_logs(
         self, event_type: Optional[str] = None, limit: int = 100
@@ -1231,6 +1340,8 @@ class DiskEvolveStore:
     # Telemetry Summary
     # ------------------------------------------------------------------
     def get_storage_stats(self) -> Dict[str, Any]:
+        # Evaluate host probes OUTSIDE self._lock so sysctl/vm_stat never block DB queries
+        watermarks = self.check_resource_watermarks()
         with self._lock:
             rc = self._conn.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS b, COALESCE(SUM(hits), 0) AS h "
@@ -1279,115 +1390,138 @@ class DiskEvolveStore:
                 "rpo_total_pairs": int(rpo_total["cnt"]),
                 "audit_log_entries": int(aud["cnt"]),
                 "ram_cache": self.ram_cache.get_stats() if self.ram_cache is not None else None,
-                "watermarks": self.check_resource_watermarks(),
+                "watermarks": watermarks,
             }
 
     # ------------------------------------------------------------------
     # Dynamic Host SSD & RAM Auto-Reservation Guard (Never Fill / Never OOM)
     # ------------------------------------------------------------------
+    def _checkpoint_wal_truncate(self) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error:
+                pass
+
     def _probe_disk_headroom(self) -> Tuple[float, float]:
-        """Return (free_pct, free_gb)."""
+        """Return (free_pct, free_gb) with 5s TTL outside DB lock."""
         if self._disk_usage_probe is not None:
             v = self._disk_usage_probe()
             if isinstance(v, tuple):
                 return float(v[0]), float(v[1])
             return float(v), float(v) * 0.5
         now_m = time.monotonic()
-        if (now_m - self._probe_cache_ts) < 1.0 and self._probe_cache_ts > 0.0:
+        if (now_m - self._probe_disk_ts) < 5.0 and self._probe_disk_ts > 0.0:
             return self._probe_cache_disk
-        try:
-            u = shutil.disk_usage(str(self.db_path.parent))
-            self._probe_cache_disk = (
-                round(100.0 * float(u.free) / max(1.0, float(u.total)), 2),
-                round(float(u.free) / 1e9, 2),
-            )
+        with self._probe_lock:
+            now_m = time.monotonic()
+            if (now_m - self._probe_disk_ts) < 5.0 and self._probe_disk_ts > 0.0:
+                return self._probe_cache_disk
+            try:
+                u = shutil.disk_usage(str(self.db_path.parent))
+                self._probe_cache_disk = (
+                    round(100.0 * float(u.free) / max(1.0, float(u.total)), 2),
+                    round(float(u.free) / 1e9, 2),
+                )
+            except Exception:
+                self._probe_cache_disk = (100.0, 1000.0)
+            self._probe_disk_ts = now_m
             return self._probe_cache_disk
-        except Exception:
-            return 100.0, 1000.0
 
     def _probe_ram_free_pct(self) -> float:
+        """Return host RAM free % with 5s TTL, executing sysctl/vm_stat strictly outside self._lock."""
         if self._ram_usage_probe is not None:
             return float(self._ram_usage_probe())
         now_m = time.monotonic()
-        if (now_m - self._probe_cache_ts) < 1.0 and self._probe_cache_ts > 0.0:
+        if (now_m - self._probe_ram_ts) < 5.0 and self._probe_ram_ts > 0.0:
             return self._probe_cache_ram
-        result = 100.0
-        try:
-            if os.path.exists("/proc/meminfo"):
-                info: Dict[str, float] = {}
-                with open("/proc/meminfo", "r", encoding="utf-8") as f:
-                    for ln in f:
-                        parts = ln.split()
-                        if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemAvailable"):
-                            info[parts[0].rstrip(":")] = float(parts[1])
-                if info.get("MemTotal", 0.0) > 0:
-                    result = round(100.0 * info.get("MemAvailable", 0.0) / info["MemTotal"], 2)
-                    self._probe_cache_ram = result
-                    self._probe_cache_ts = now_m
-                    return result
-        except Exception:
-            pass
-        try:
-            tot = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
-            vm = subprocess.check_output(["vm_stat"], text=True)
-            ps_m = re.search(r"page size of (\d+) bytes", vm)
-            page_sz = int(ps_m.group(1)) if ps_m else 4096
-            avail_pages = 0
-            for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
-                m = re.search(rf"{label}:\s+(\d+)", vm)
-                if m:
-                    avail_pages += int(m.group(1))
-            if tot > 0 and avail_pages > 0:
-                result = round(100.0 * float(avail_pages * page_sz) / float(tot), 2)
-        except Exception:
-            pass
-        self._probe_cache_ram = result
-        self._probe_cache_ts = now_m
-        return result
+        with self._probe_lock:
+            now_m = time.monotonic()
+            if (now_m - self._probe_ram_ts) < 5.0 and self._probe_ram_ts > 0.0:
+                return self._probe_cache_ram
+            result = 100.0
+            try:
+                if os.path.exists("/proc/meminfo"):
+                    info: Dict[str, float] = {}
+                    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                        for ln in f:
+                            parts = ln.split()
+                            if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemAvailable"):
+                                info[parts[0].rstrip(":")] = float(parts[1])
+                    if info.get("MemTotal", 0.0) > 0:
+                        result = round(100.0 * info.get("MemAvailable", 0.0) / info["MemTotal"], 2)
+                        self._probe_cache_ram = result
+                        self._probe_ram_ts = now_m
+                        return result
+            except Exception:
+                pass
+            try:
+                tot = int(
+                    subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2.0).strip()
+                )
+                vm = subprocess.check_output(["vm_stat"], text=True, timeout=2.0)
+                ps_m = re.search(r"page size of (\d+) bytes", vm)
+                page_sz = int(ps_m.group(1)) if ps_m else 4096
+                avail_pages = 0
+                for label in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                    m = re.search(rf"{label}:\s+(\d+)", vm)
+                    if m:
+                        avail_pages += int(m.group(1))
+                if tot > 0 and avail_pages > 0:
+                    result = round(100.0 * float(avail_pages * page_sz) / float(tot), 2)
+            except Exception:
+                pass
+            self._probe_cache_ram = result
+            self._probe_ram_ts = now_m
+            return result
 
     def check_resource_watermarks(self) -> Dict[str, Any]:
         """Evaluate host SSD & RAM headroom; auto-freeze growth or shrink caches under pressure."""
         disk_free_pct, disk_free_gb = self._probe_disk_headroom()
         ram_free_pct = self._probe_ram_free_pct()
-        was_ram_high = self.ram_pressure_active
-        self.disk_growth_frozen = (
-            (disk_free_pct < self.min_free_disk_pct and disk_free_gb < self.min_free_disk_gb)
-            or (disk_free_gb < min(2.0, self.min_free_disk_gb))
-        )
-        self.ram_pressure_active = ram_free_pct < self.min_free_ram_pct
+
+        with self._lock:
+            was_ram_high = self.ram_pressure_active
+            self.disk_growth_frozen = (
+                (disk_free_pct < self.min_free_disk_pct and disk_free_gb < self.min_free_disk_gb)
+                or (disk_free_gb < min(2.0, self.min_free_disk_gb))
+            )
+            self.ram_pressure_active = ram_free_pct < self.min_free_ram_pct
+
+            # Dynamically shrink SQLite RAM page cache under memory pressure (64 MB -> 8 MB)
+            if self.ram_pressure_active and not was_ram_high:
+                try:
+                    self._conn.execute("PRAGMA cache_size=-8000;")
+                    self._conn.execute("PRAGMA shrink_memory;")
+                except sqlite3.OperationalError:
+                    pass
+            elif (not self.ram_pressure_active) and was_ram_high:
+                try:
+                    self._conn.execute("PRAGMA cache_size=-64000;")
+                except sqlite3.OperationalError:
+                    pass
+            ram_now_high = self.ram_pressure_active
+            disk_frozen = self.disk_growth_frozen
 
         # Automatically shrink Tier-0 RAMDisk hot cache under RAM pressure, restore when healthy
-        if self.ram_pressure_active and self.ram_cache is not None:
+        if ram_now_high and self.ram_cache is not None:
             ram_stats = self.ram_cache.get_stats()
             if (not was_ram_high) or (
                 ram_stats["current_bytes"] > int(self.ram_cache.max_bytes * 0.25)
             ):
                 self.ram_cache.shrink_under_pressure(target_ratio=0.25)
-        elif (not self.ram_pressure_active) and was_ram_high and self.ram_cache is not None:
+        elif (not ram_now_high) and was_ram_high and self.ram_cache is not None:
             self.ram_cache.restore_normal_cap()
-
-        # Dynamically shrink SQLite RAM page cache under memory pressure (64 MB -> 8 MB)
-        if self.ram_pressure_active and not was_ram_high:
-            try:
-                self._conn.execute("PRAGMA cache_size=-8000;")
-                self._conn.execute("PRAGMA shrink_memory;")
-            except sqlite3.OperationalError:
-                pass
-        elif (not self.ram_pressure_active) and was_ram_high:
-            try:
-                self._conn.execute("PRAGMA cache_size=-64000;")
-            except sqlite3.OperationalError:
-                pass
 
         return {
             "disk_free_pct": disk_free_pct,
             "disk_free_gb": disk_free_gb,
             "min_free_disk_pct": self.min_free_disk_pct,
             "min_free_disk_gb": self.min_free_disk_gb,
-            "disk_growth_frozen": self.disk_growth_frozen,
+            "disk_growth_frozen": disk_frozen,
             "ram_free_pct": ram_free_pct,
             "min_free_ram_pct": self.min_free_ram_pct,
-            "ram_pressure_active": self.ram_pressure_active,
+            "ram_pressure_active": ram_now_high,
         }
 
     def _emergency_evict_locked(self, now: float, target_ratio: float = 0.75) -> int:
@@ -1423,6 +1557,54 @@ class DiskEvolveStore:
     # ------------------------------------------------------------------
     # Portable Decoupled Knowledge Capsule (Zero-Amnesia Redeploy & Upgrade)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _stream_file_sha256_and_size(path: Path) -> Tuple[str, int]:
+        hasher = hashlib.sha256()
+        total = 0
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total += len(chunk)
+        return hasher.hexdigest(), total
+
+    @staticmethod
+    def _read_tar_member_bounded(
+        tf: tarfile.TarFile,
+        member: tarfile.TarInfo,
+        max_bytes: int,
+        dest_path: Optional[Path] = None,
+    ) -> Tuple[bytes, str, int]:
+        fh = tf.extractfile(member)
+        if fh is None:
+            raise ValueError(f"Unreadable capsule member: {member.name}")
+        hasher = hashlib.sha256()
+        total = 0
+        buf: List[bytes] = []
+        out_fh = dest_path.open("wb") if dest_path is not None else None
+        try:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"Capsule member '{member.name}' exceeds {max_bytes} byte limit"
+                    )
+                hasher.update(chunk)
+                if out_fh is not None:
+                    out_fh.write(chunk)
+                else:
+                    buf.append(chunk)
+        finally:
+            if out_fh is not None:
+                out_fh.close()
+            fh.close()
+        return (b"".join(buf) if out_fh is None else b""), hasher.hexdigest(), total
+
     def export_capsule(
         self,
         capsule_path: Union[str, Path],
@@ -1431,6 +1613,7 @@ class DiskEvolveStore:
         """Export a consistent, SHA256-verified portable .tar.gz Knowledge Capsule live under WAL."""
         target = Path(capsule_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_tar = target.with_suffix(target.suffix + ".tmp")
         with tempfile.TemporaryDirectory(prefix="modelbank_capsule_exp_") as td:
             snap_db = Path(td) / "modelbank_store.sqlite3"
             with self._lock:
@@ -1439,78 +1622,187 @@ class DiskEvolveStore:
                     self._conn.backup(dst_conn)
                 finally:
                     dst_conn.close()
-                stats = self.get_storage_stats()
-                db_bytes = snap_db.read_bytes()
-                db_sha = hashlib.sha256(db_bytes).hexdigest()
-                manifest = {
-                    "format": "modelbank_knowledge_capsule_v1",
-                    "exported_at": time.time(),
-                    "base_model_fingerprint": base_model_fingerprint
-                    or self.get_meta("base_model_fingerprint", ""),
-                    "kb_version": stats["kb_version"],
-                    "active_lora_generation": stats["active_lora_generation"],
-                    "active_experiences": stats["active_experiences"],
-                    "web_cache_entries": stats["web_cache_entries"],
-                    "rpo_pending_pairs": stats["rpo_pending_pairs"],
-                    "db_sha256": db_sha,
-                    "db_bytes": len(db_bytes),
-                }
-                man_path = Path(td) / "manifest.json"
-                man_path.write_text(
-                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
+                stats_kb_ver = self.get_kb_version()
+                active_gen = self.get_meta("active_lora_generation", "gen-0-base")
+                base_fp = base_model_fingerprint or self.get_meta("base_model_fingerprint", "")
+                exp_active = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM experience_bank WHERE superseded_by IS NULL"
+                    ).fetchone()["cnt"]
                 )
-                tmp_tar = target.with_suffix(target.suffix + ".tmp")
+                web_entries = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM web_evidence_cache"
+                    ).fetchone()["cnt"]
+                )
+                rpo_pending = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM rpo_preference_queue WHERE consumed = 0"
+                    ).fetchone()["cnt"]
+                )
+
+            db_sha, db_size = self._stream_file_sha256_and_size(snap_db)
+            manifest = {
+                "format": "modelbank_knowledge_capsule_v1",
+                "exported_at": time.time(),
+                "base_model_fingerprint": base_fp,
+                "kb_version": stats_kb_ver,
+                "active_lora_generation": active_gen,
+                "active_experiences": exp_active,
+                "web_cache_entries": web_entries,
+                "rpo_pending_pairs": rpo_pending,
+                "db_sha256": db_sha,
+                "db_bytes": db_size,
+            }
+            man_path = Path(td) / "manifest.json"
+            man_path.write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            try:
                 with tarfile.open(str(tmp_tar), "w:gz") as tf:
                     tf.add(str(man_path), arcname="manifest.json")
                     tf.add(str(snap_db), arcname="modelbank_store.sqlite3")
-                tmp_tar.replace(target)
-                self.log_audit(
-                    "capsule_exported",
-                    {
-                        "capsule_path": str(target),
-                        "db_sha256": db_sha,
-                        "kb_version": stats["kb_version"],
-                    },
-                )
-                return manifest
+                try:
+                    os.chmod(str(tmp_tar), 0o600)
+                except OSError:
+                    pass
+                os.replace(str(tmp_tar), str(target))
+            except Exception:
+                try:
+                    if tmp_tar.exists():
+                        tmp_tar.unlink()
+                except OSError:
+                    pass
+                raise
+
+            self.log_audit(
+                "capsule_exported",
+                {
+                    "capsule_path": str(target),
+                    "db_sha256": db_sha,
+                    "kb_version": stats_kb_ver,
+                },
+            )
+            return manifest
 
     def import_capsule(
         self,
         capsule_path: Union[str, Path],
         new_base_model_fingerprint: str = "",
+        expected_sha256: str = "",
+        trust_lora_path: bool = False,
+        max_db_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Verify SHA256 & restore/migrate Knowledge Capsule onto a fresh node or upgraded base model."""
+        """Safely validate & restore/migrate a Knowledge Capsule with strict tar/SQLite integrity checks."""
         src = Path(capsule_path)
         if not src.exists():
             raise FileNotFoundError(f"Capsule not found: {src}")
-        with tempfile.TemporaryDirectory(prefix="modelbank_capsule_imp_") as td:
-            with tarfile.open(str(src), "r:gz") as tf:
-                names = set(tf.getnames())
-                db_member = (
-                    "modelbank_store.sqlite3"
-                    if "modelbank_store.sqlite3" in names
-                    else ("evolve_store.sqlite3" if "evolve_store.sqlite3" in names else "")
-                )
-                if "manifest.json" not in names or not db_member:
-                    raise ValueError("Invalid capsule archive: missing manifest or db")
-                man_bytes = tf.extractfile("manifest.json").read()
-                db_bytes = tf.extractfile(db_member).read()
-            manifest = json.loads(man_bytes.decode("utf-8"))
-            got_sha = hashlib.sha256(db_bytes).hexdigest()
-            if got_sha != manifest.get("db_sha256"):
-                raise ValueError(
-                    f"Capsule SHA256 mismatch: expected {manifest.get('db_sha256')}, got {got_sha}"
-                )
-            snap_db = Path(td) / "modelbank_store.sqlite3"
-            snap_db.write_bytes(db_bytes)
+        db_cap = int(max_db_bytes) if max_db_bytes is not None else self.max_capsule_db_bytes
+        if db_cap < 1024:
+            raise ValueError("max_db_bytes must be >= 1024")
 
+        with tempfile.TemporaryDirectory(prefix="modelbank_capsule_imp_") as td:
+            snap_db = Path(td) / "modelbank_store.sqlite3"
+            with tarfile.open(str(src), "r:gz") as tf:
+                members = tf.getmembers()
+                seen_names = set()
+                member_map: Dict[str, tarfile.TarInfo] = {}
+                for m in members:
+                    name = m.name
+                    if name in seen_names:
+                        raise ValueError(f"Duplicate capsule archive member: {name!r}")
+                    seen_names.add(name)
+                    if not m.isfile():
+                        raise ValueError(f"Unsafe non-regular member in capsule: {name!r}")
+                    if "/" in name or "\\" in name or ".." in name or os.path.isabs(name):
+                        raise ValueError(f"Unsafe member path in capsule: {name!r}")
+                    if name not in ("manifest.json", "modelbank_store.sqlite3", "evolve_store.sqlite3"):
+                        raise ValueError(f"Unexpected member in capsule: {name!r}")
+                    member_map[name] = m
+
+                db_member_name = (
+                    "modelbank_store.sqlite3"
+                    if "modelbank_store.sqlite3" in member_map
+                    else ("evolve_store.sqlite3" if "evolve_store.sqlite3" in member_map else "")
+                )
+                if "manifest.json" not in member_map or not db_member_name:
+                    raise ValueError("Invalid capsule archive: missing manifest or db")
+
+                man_bytes, _, _ = self._read_tar_member_bounded(
+                    tf, member_map["manifest.json"], _MAX_CAPSULE_MANIFEST_BYTES
+                )
+                _, got_sha, got_size = self._read_tar_member_bounded(
+                    tf, member_map[db_member_name], db_cap, dest_path=snap_db
+                )
+
+            manifest = json.loads(man_bytes.decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Capsule manifest must be a JSON object")
+            man_sha = str(manifest.get("db_sha256") or "").strip().lower()
+            if not man_sha or not hmac.compare_digest(got_sha.lower(), man_sha):
+                raise ValueError(
+                    f"Capsule SHA256 mismatch: expected {man_sha}, got {got_sha}"
+                )
+            if expected_sha256 and not hmac.compare_digest(
+                got_sha.lower(), expected_sha256.strip().lower()
+            ):
+                raise ValueError(
+                    f"Capsule expected_sha256 mismatch: expected {expected_sha256}, got {got_sha}"
+                )
+            if "db_bytes" in manifest and int(manifest["db_bytes"]) != got_size:
+                raise ValueError(
+                    f"Capsule db_bytes mismatch: expected {manifest['db_bytes']}, got {got_size}"
+                )
+
+            # Validate candidate SQLite DB strictly BEFORE modifying live DB
+            val_conn = sqlite3.connect(str(snap_db))
+            try:
+                integ_rows = val_conn.execute("PRAGMA integrity_check;").fetchall()
+                if len(integ_rows) != 1 or str(integ_rows[0][0]).lower() != "ok":
+                    raise ValueError(f"Capsule SQLite integrity_check failed: {integ_rows[:3]}")
+                tables = {
+                    str(r[0])
+                    for r in val_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                missing = _REQUIRED_CAPSULE_TABLES - tables
+                if missing:
+                    raise ValueError(f"Capsule DB missing required tables: {sorted(missing)}")
+                unsafe_objs = val_conn.execute(
+                    "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+                ).fetchall()
+                if unsafe_objs:
+                    raise ValueError(
+                        f"Capsule DB contains unexpected triggers/views: {[tuple(r) for r in unsafe_objs]}"
+                    )
+            finally:
+                val_conn.close()
+
+            backup_db = Path(td) / "live_backup.sqlite3"
             with self._lock:
+                # 1. Backup current live DB first; abort without modifying live DB if backup fails
+                bkp_conn = sqlite3.connect(str(backup_db))
+                try:
+                    self._conn.backup(bkp_conn)
+                finally:
+                    bkp_conn.close()
+
+                # 2. Restore validated capsule DB atomically; rollback from backup on any failure
                 src_conn = sqlite3.connect(str(snap_db))
                 try:
                     src_conn.backup(self._conn)
+                except Exception:
+                    rb_conn = sqlite3.connect(str(backup_db))
+                    try:
+                        rb_conn.backup(self._conn)
+                    finally:
+                        rb_conn.close()
+                    raise
                 finally:
                     src_conn.close()
+
                 self._configure_pragmas()
                 if self.ram_cache is not None:
                     self.ram_cache.clear()
@@ -1522,10 +1814,12 @@ class DiskEvolveStore:
                 )
                 if new_base_model_fingerprint:
                     self.set_meta("base_model_fingerprint", new_base_model_fingerprint)
+                # Always clear untrusted filesystem LoRA path from imported capsule unless explicitly trusted
+                if not trust_lora_path or base_changed:
+                    self.set_meta("active_lora_path", "")
                 if base_changed:
                     # Never load mismatched LoRA weights onto an upgraded base model; keep 100% of knowledge & RPO queue!
                     self.set_meta("active_lora_generation", "gen-0-base-upgraded")
-                    self.set_meta("active_lora_path", "")
                     self.set_meta("lora_needs_retrain", "true")
                 self.log_audit(
                     "capsule_imported",
@@ -1535,12 +1829,13 @@ class DiskEvolveStore:
                         "new_base_fingerprint": new_base_model_fingerprint,
                         "base_model_changed": base_changed,
                         "restored_kb_version": self.get_kb_version(),
+                        "trust_lora_path": bool(trust_lora_path and not base_changed),
                     },
                 )
-                return {
-                    "restored": True,
-                    "db_sha256": got_sha,
-                    "base_model_changed": base_changed,
-                    "lora_needs_retrain": base_changed,
-                    "stats": self.get_storage_stats(),
-                }
+            return {
+                "restored": True,
+                "db_sha256": got_sha,
+                "base_model_changed": base_changed,
+                "lora_needs_retrain": base_changed,
+                "stats": self.get_storage_stats(),
+            }

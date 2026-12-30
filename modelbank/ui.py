@@ -10,6 +10,7 @@ Aligned directly to https://modelbank.ai visual identity:
 from __future__ import annotations
 
 import html
+import json
 from pathlib import Path
 
 _DEFAULT_THEME_CSS = """\
@@ -1412,7 +1413,7 @@ __MODELBANK_THEME_CSS__
             <circle cx="26.2" cy="24.2" r="2.8" fill="#22C55E"/>
           </svg>
           <span class="brand-name">ModelBank</span>
-          <span class="brand-ver">v1.0</span>
+          <span class="brand-ver">v1.0.1</span>
         </div>
         <button id="toggle-search-btn" class="rail-icon-btn" type="button" title="搜索对话 / Search">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -2360,7 +2361,7 @@ __MODELBANK_THEME_CSS__
     (function () {
       "use strict";
 
-      var DEFAULT_MODEL = "__MODELBANK_DEFAULT_MODEL__";
+      var DEFAULT_MODEL = __MODELBANK_DEFAULT_MODEL_JS__;
       var VALID_VIEWS = ["chat", "models", "cluster", "knowledge", "experts"];
       var THREADS_KEY = "modelbank_studio_threads_v1";
 
@@ -4216,14 +4217,16 @@ __MODELBANK_THEME_CSS__
 
 def render_control_plane_html(
     default_model: str = "ModelBank/ModelBank-MB1-Ultra",
-    version: str = "1.0.0",
+    version: str = "1.0.1",
 ) -> str:
     """Render the complete zero-dependency single-file ModelBank Studio Web UI."""
     safe_model = html.escape(default_model, quote=True)
+    safe_model_js = json.dumps(str(default_model)).replace("</", "<\\/")
     safe_ver = html.escape(version, quote=True)
     theme_css = load_theme_css()
     return (
         _STUDIO_HTML_TEMPLATE.replace("__MODELBANK_THEME_CSS__", theme_css)
+        .replace("__MODELBANK_DEFAULT_MODEL_JS__", safe_model_js)
         .replace("__MODELBANK_DEFAULT_MODEL__", safe_model)
         .replace("__MODELBANK_VERSION__", safe_ver)
     )

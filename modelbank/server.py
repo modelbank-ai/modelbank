@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import hashlib
+import hmac
 import json
+import math
 import re
 import ssl
 import time
@@ -15,7 +18,12 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from .backend_pool import BackendNode, HotPlugBackendPool
 from .collaborator import CollaborationReport, MultiExpertCollaborator
-from .config import VALID_COLLABORATION_MODES, ModelBankConfig
+from .config import (
+    VALID_COLLABORATION_MODES,
+    ModelBankConfig,
+    format_host_header,
+    has_control_chars,
+)
 from .evolve_loop import (
     AdaptiveBanditRouter,
     ExperienceDistiller,
@@ -25,11 +33,32 @@ from .evolve_loop import (
 from .omni_experts import ExpertSpec, OmniExpertCoordinator
 from .ram_cache import RamDiskHotCache
 from .storage import DiskEvolveStore, normalize_text
-from .tool_guard import normalize_and_guard_tool_calls
+from .tool_guard import _fenced_code_spans, _in_spans, normalize_and_guard_tool_calls
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
+
+MAX_REQ_BYTES = 4 * 1024 * 1024
+MAX_RESP_BYTES = 16 * 1024 * 1024
+MAX_HEADER_COUNT = 100
+MAX_HEADER_BYTES = 65536
+HTTP_READ_TIMEOUT_S = 15.0
+_MAX_KB_BATCH_SIZE = 500
+_EXPERIENCE_DELIMITER_RE = re.compile(
+    r"</?(?:verified_experience_memory|untrusted_web_evidence)[^>]*>",
+    re.IGNORECASE,
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP request or chunked body exceeds MAX_REQ_BYTES."""
+
+
+class _HeaderTooLargeError(Exception):
+    """Raised when HTTP headers exceed count or byte limits."""
+
 
 _XML_WEB_SEARCH_RE = re.compile(
     r"<tool_call>\s*<function=web_search>([\s\S]*?)</function>\s*</tool_call>",
@@ -45,8 +74,13 @@ _JSON_TOOL_CALL_RE = re.compile(
 )
 
 
-def _extract_web_search_query(message: Dict[str, Any]) -> Optional[str]:
-    """Detect XML or JSON structured web_search tool calls in an assistant message."""
+def _extract_web_search_call(
+    message: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Detect structured or XML web_search tool calls (ignoring fenced code blocks).
+
+    Returns (query, tool_call_id).
+    """
     tool_calls = message.get("tool_calls")
     if isinstance(tool_calls, list):
         for tc in tool_calls:
@@ -65,36 +99,46 @@ def _extract_web_search_query(message: Dict[str, Any]) -> Optional[str]:
                     args = {}
                 q = str(args.get("query") or args.get("q") or "").strip()
                 if q:
-                    return q
+                    tc_id = str(tc.get("id") or "").strip() or None
+                    return q, tc_id
 
     content = str(message.get("content") or "")
-    if "<tool_call>" not in content:
-        return None
+    if "<tool_call>" not in content.lower():
+        return None, None
 
-    m = _XML_WEB_SEARCH_RE.search(content)
-    if m:
+    code_spans = _fenced_code_spans(content)
+    for m in _XML_WEB_SEARCH_RE.finditer(content):
+        if _in_spans(m.start(), code_spans):
+            continue
         inner = m.group(1)
         params = {
             k.strip().lower(): v.strip() for k, v in _XML_PARAM_RE.findall(inner)
         }
         q = params.get("query") or params.get("q") or ""
         if q:
-            return q
+            return q, None
 
-    jm = _JSON_TOOL_CALL_RE.search(content)
-    if jm:
+    for jm in _JSON_TOOL_CALL_RE.finditer(content):
+        if _in_spans(jm.start(), code_spans):
+            continue
         try:
             obj = json.loads(jm.group(1))
-            if str(obj.get("name") or "").strip().lower() == "web_search":
+            if isinstance(obj, dict) and str(obj.get("name") or "").strip().lower() == "web_search":
                 args = obj.get("arguments") or {}
                 if isinstance(args, str):
                     args = json.loads(args)
-                q = str(args.get("query") or args.get("q") or "").strip()
-                if q:
-                    return q
+                if isinstance(args, dict):
+                    q = str(args.get("query") or args.get("q") or "").strip()
+                    if q:
+                        return q, (str(obj.get("id") or "").strip() or None)
         except Exception:
             pass
-    return None
+    return None, None
+
+
+def _extract_web_search_query(message: Dict[str, Any]) -> Optional[str]:
+    q, _ = _extract_web_search_call(message)
+    return q
 
 
 def _extract_user_prompt(messages: List[Dict[str, Any]]) -> str:
@@ -115,39 +159,94 @@ def _extract_user_prompt(messages: List[Dict[str, Any]]) -> str:
 
 
 def _canonicalize_messages(messages: List[Dict[str, Any]]) -> str:
-    """Deterministic serialization of conversation messages for cache keying."""
+    """Deterministic serialization of conversation messages including tool metadata for cache keying."""
     normalized = []
     for m in messages:
+        if not isinstance(m, dict):
+            normalized.append(json.dumps(m, sort_keys=True, ensure_ascii=False))
+            continue
         role = str(m.get("role") or "")
         content = m.get("content")
         if isinstance(content, str):
             c_norm = normalize_text(content)
         else:
             c_norm = json.dumps(content, sort_keys=True, ensure_ascii=False)
-        normalized.append(f"{role}:{c_norm}")
+        entry: Dict[str, Any] = {"role": role, "content": c_norm}
+        if m.get("name"):
+            entry["name"] = str(m.get("name"))
+        if m.get("tool_call_id"):
+            entry["tool_call_id"] = str(m.get("tool_call_id"))
+        if m.get("tool_calls"):
+            entry["tool_calls"] = m.get("tool_calls")
+        normalized.append(json.dumps(entry, sort_keys=True, ensure_ascii=False))
     return "\n".join(normalized)
 
 
-async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+async def _read_chunked_body(
+    reader: asyncio.StreamReader,
+    max_bytes: int = MAX_REQ_BYTES,
+) -> bytes:
+    """Strictly bounded RFC 7230 chunked transfer decoder (blocks DoS & smuggling)."""
     chunks: List[bytes] = []
+    total_bytes = 0
     while True:
-        line = await reader.readline()
+        try:
+            line = await reader.readline()
+        except asyncio.LimitOverrunError as exc:
+            raise ValueError(f"Chunk header line too long: {exc}") from exc
         if not line:
-            break
+            raise ValueError("Unexpected EOF reading chunk size")
+        if not line.endswith(b"\n"):
+            raise ValueError("Truncated chunk size line")
         size_token = line.split(b";", 1)[0].strip()
-        if not size_token:
-            continue
+        if not size_token or not all(c in b"0123456789abcdefABCDEF" for c in size_token):
+            raise ValueError("Malformed chunk size token")
         chunk_size = int(size_token, 16)
+        if chunk_size < 0:
+            raise ValueError("Negative chunk size")
         if chunk_size == 0:
+            trailer_lines = 0
+            trailer_bytes = 0
             while True:
-                trailer = await reader.readline()
-                if not trailer or trailer in (b"\r\n", b"\n"):
+                try:
+                    trailer = await reader.readline()
+                except asyncio.LimitOverrunError as exc:
+                    raise ValueError(f"Chunk trailer too long: {exc}") from exc
+                if not trailer:
+                    raise ValueError("Unexpected EOF in chunk trailers")
+                if trailer in (b"\r\n", b"\n"):
                     break
+                trailer_lines += 1
+                trailer_bytes += len(trailer)
+                if trailer_lines > 100 or trailer_bytes > 16384:
+                    raise ValueError("Chunk trailers exceed safety limits")
             break
+        if total_bytes + chunk_size > max_bytes:
+            raise _PayloadTooLargeError(f"Chunked body exceeds {max_bytes} byte limit")
         data = await reader.readexactly(chunk_size)
         chunks.append(data)
-        await reader.readexactly(2)
+        total_bytes += chunk_size
+        crlf = await reader.readexactly(2)
+        if crlf != b"\r\n":
+            raise ValueError("Missing CRLF terminator after chunk data")
     return b"".join(chunks)
+
+
+async def _read_bounded_eof(
+    reader: asyncio.StreamReader,
+    max_bytes: int,
+) -> bytes:
+    buf: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await reader.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _PayloadTooLargeError(f"Response exceeds {max_bytes} byte limit")
+        buf.append(chunk)
+    return b"".join(buf)
 
 
 async def async_http_post_json(
@@ -155,26 +254,38 @@ async def async_http_post_json(
     payload: Dict[str, Any],
     headers: Optional[Dict[str, str]] = None,
     timeout_s: float = 120.0,
+    max_resp_bytes: int = MAX_RESP_BYTES,
 ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client (zero thread-pool limits)."""
+    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client with CRLF, IPv6, and byte-cap safety."""
+    if has_control_chars(url):
+        raise ValueError("Outbound URL must not contain CR/LF or control characters")
     parsed = urllib.parse.urlparse(url)
     scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported outbound scheme: {scheme!r}")
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if scheme == "https" else 80)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
+    if has_control_chars(host) or has_control_chars(path):
+        raise ValueError("Outbound host/path must not contain control characters")
 
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req_headers = {
-        "Host": f"{host}:{port}",
+        "Host": format_host_header(host, port),
         "Content-Type": "application/json",
         "Accept": "application/json",
         "Content-Length": str(len(body_bytes)),
         "Connection": "close",
     }
     if headers:
-        req_headers.update(headers)
+        for hk, hv in headers.items():
+            sk = str(hk)
+            sv = str(hv)
+            if has_control_chars(sk) or has_control_chars(sv) or ":" in sk or " " in sk:
+                raise ValueError(f"Invalid outbound HTTP header: {sk!r}")
+            req_headers[sk] = sv
 
     header_lines = [f"POST {path} HTTP/1.1"] + [
         f"{k}: {v}" for k, v in req_headers.items()
@@ -183,7 +294,7 @@ async def async_http_post_json(
 
     async def _exchange() -> Tuple[int, Dict[str, str], Dict[str, Any]]:
         ssl_ctx = ssl.create_default_context() if scheme == "https" else None
-        reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
+        reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx, limit=MAX_HEADER_BYTES)
         try:
             writer.write(raw_req)
             await writer.drain()
@@ -192,13 +303,19 @@ async def async_http_post_json(
             if not status_line:
                 raise ConnectionError("Empty HTTP response from backend")
             parts = status_line.decode("latin-1").strip().split(" ", 2)
-            status_code = int(parts[1]) if len(parts) >= 2 else 502
+            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
 
             resp_headers: Dict[str, str] = {}
+            header_count = 0
+            header_bytes = 0
             while True:
                 hline = await reader.readline()
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
+                header_count += 1
+                header_bytes += len(hline)
+                if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
+                    raise ValueError("Upstream HTTP response headers exceed safety limits")
                 decoded = hline.decode("latin-1").strip()
                 if ":" in decoded:
                     k, v = decoded.split(":", 1)
@@ -206,12 +323,17 @@ async def async_http_post_json(
 
             te = resp_headers.get("transfer-encoding", "").lower()
             if "chunked" in te:
-                resp_body = await _read_chunked_body(reader)
+                resp_body = await _read_chunked_body(reader, max_bytes=max_resp_bytes)
             elif "content-length" in resp_headers:
-                cl = int(resp_headers["content-length"])
+                cl_str = resp_headers["content-length"].strip()
+                if not (cl_str.isascii() and cl_str.isdigit()):
+                    raise ValueError("Invalid upstream Content-Length")
+                cl = int(cl_str)
+                if cl > max_resp_bytes:
+                    raise _PayloadTooLargeError(f"Upstream response exceeds {max_resp_bytes} bytes")
                 resp_body = await reader.readexactly(cl) if cl > 0 else b""
             else:
-                resp_body = await reader.read()
+                resp_body = await _read_bounded_eof(reader, max_bytes=max_resp_bytes)
 
             text = resp_body.decode("utf-8", errors="replace").strip()
             data = json.loads(text) if text else {}
@@ -261,6 +383,7 @@ class ModelBankServer:
             min_free_disk_gb=config.min_free_disk_gb,
             min_free_ram_pct=config.min_free_ram_pct,
             ram_cache=self.ram_cache,
+            max_capsule_db_bytes=config.max_capsule_db_bytes,
         )
         if store is not None and self.ram_cache is not None and store.ram_cache is None:
             store.attach_ram_cache(self.ram_cache)
@@ -281,6 +404,7 @@ class ModelBankServer:
                     max_concurrent=config.max_concurrent_llm,
                     api_key=config.backend_api_key,
                     enabled=True,
+                    allow_private=config.allow_private_backends,
                 ),
                 replace=True,
             )
@@ -299,6 +423,7 @@ class ModelBankServer:
             cache_ttl_s=config.response_cache_ttl_s,
             cb_failure_threshold=config.cb_failure_threshold,
             cb_recovery_timeout_s=config.cb_recovery_timeout_s,
+            allow_private_backends=config.allow_private_backends,
         )
         self.collaborator = MultiExpertCollaborator(
             config=config,
@@ -332,11 +457,22 @@ class ModelBankServer:
     async def start(self) -> Tuple[str, int]:
         self._started_at = time.monotonic()
         self._llm_semaphore = asyncio.Semaphore(self.config.max_concurrent_llm)
+        if (
+            self.config.host not in _LOOPBACK_HOSTS
+            and not self.config.admin_api_key
+        ):
+            print(
+                "[ModelBank SECURITY WARNING] Non-loopback bind "
+                f"({self.config.host}) with empty admin_api_key — set "
+                "MODELBANK_ADMIN_API_KEY to protect mutating /v1/modelbank/* routes.",
+                flush=True,
+            )
         self._server = await asyncio.start_server(
             self._handle_connection,
             host=self.config.host,
             port=self.config.port,
             backlog=256,
+            limit=MAX_HEADER_BYTES,
         )
         sock = self._server.sockets[0]
         addr = sock.getsockname()
@@ -395,6 +531,7 @@ class ModelBankServer:
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
 
+            released = False
             try:
                 status, _, data = await async_http_post_json(
                     url=url,
@@ -403,25 +540,41 @@ class ModelBankServer:
                     timeout_s=self.config.backend_timeout_s,
                 )
                 if status >= 500:
-                    raise RuntimeError(f"Backend[{node.node_id}] HTTP {status}: {data}")
+                    raise RuntimeError(f"Backend[{node.node_id}] HTTP {status}")
                 if status >= 400:
-                    self.backend_pool.release_node(node.node_id, success=True)
-                    raise ValueError(f"Backend client error HTTP {status}: {data}")
-                self.backend_pool.release_node(node.node_id, success=True)
+                    self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
+                    released = True
+                    raise ValueError(f"Backend client error HTTP {status}")
+                self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
+                released = True
                 return data, node.node_id
             except ValueError:
                 raise
+            except asyncio.CancelledError:
+                if not released:
+                    self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
+                    released = True
+                raise
             except Exception as exc:
-                self.backend_pool.release_node(
-                    node.node_id, success=False, error=f"{type(exc).__name__}: {exc}"
-                )
+                if not released:
+                    self.backend_pool.release_node(
+                        node.node_id,
+                        success=False,
+                        error=type(exc).__name__,
+                        node_ref=node,
+                    )
+                    released = True
                 tried.add(node.node_id)
                 last_exc = exc
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.03 * (attempt + 1))
+            finally:
+                if not released:
+                    self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
+                    released = True
 
         raise RuntimeError(
-            f"All backend pool nodes unavailable after {max_attempts} attempts: {last_exc}"
+            f"All backend pool nodes unavailable after {max_attempts} attempts ({type(last_exc).__name__ if last_exc else 'none'})"
         )
 
     # ------------------------------------------------------------------
@@ -436,7 +589,10 @@ class ModelBankServer:
         if not experiences:
             return copy.deepcopy(messages)
         lines = [
-            f"- [source={e['source']}, conf={float(e['confidence']):.2f}, title={e['title']}] {e['content']}"
+            f"- [source={_EXPERIENCE_DELIMITER_RE.sub('', str(e['source']))}, "
+            f"conf={float(e['confidence']):.2f}, "
+            f"title={_EXPERIENCE_DELIMITER_RE.sub('', str(e['title']))}] "
+            f"{_EXPERIENCE_DELIMITER_RE.sub('', str(e['content']))}"
             for e in experiences
         ]
         block = (
@@ -652,72 +808,81 @@ class ModelBankServer:
         web_results: List[WebEvidenceResult] = []
         seen_turn_queries: Set[str] = set()
         force_offline = self.config.notification_mode == "offline_only"
+        llm_sem = self._get_llm_semaphore()
 
-        async with self._get_llm_semaphore():
-            resp_obj, served_node, collab_web, collab_report = await self.collaborator.run(
-                req_body=req_body,
-                working_messages=working_messages,
-                base_payload=backend_payload,
-                user_prompt=user_prompt,
-                invoke_backend=self._call_backend_chat,
-                force_offline=force_offline,
+        resp_obj, served_node, collab_web, collab_report = await self.collaborator.run(
+            req_body=req_body,
+            working_messages=working_messages,
+            base_payload=backend_payload,
+            user_prompt=user_prompt,
+            invoke_backend=self._call_backend_chat,
+            force_offline=force_offline,
+            llm_semaphore=llm_sem,
+        )
+        if collab_web:
+            web_results.extend(collab_web)
+
+        for _ in range(max(0, int(self.config.max_tool_rounds))):
+            choices = resp_obj.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                break
+            assistant_msg = choices[0].get("message") or {}
+            search_query, search_tc_id = _extract_web_search_call(assistant_msg)
+            if not search_query:
+                break
+            norm_sq = " ".join(search_query.lower().split())
+            if norm_sq in seen_turn_queries:
+                break
+            seen_turn_queries.add(norm_sq)
+
+            # Execute web search OUTSIDE llm_semaphore to prevent head-of-line blocking
+            web_res = await self.web_gateway.search(
+                search_query, force_offline=force_offline
             )
-            if collab_web:
-                web_results.extend(collab_web)
+            web_results.append(web_res)
 
-            for _ in range(max(0, int(self.config.max_tool_rounds))):
-                choices = resp_obj.get("choices") or []
-                if not choices or not isinstance(choices[0], dict):
-                    break
-                assistant_msg = choices[0].get("message") or {}
-                search_query = _extract_web_search_query(assistant_msg)
-                if not search_query:
-                    break
-                norm_sq = " ".join(search_query.lower().split())
-                if norm_sq in seen_turn_queries:
-                    break
-                seen_turn_queries.add(norm_sq)
-
-                web_res = await self.web_gateway.search(
-                    search_query, force_offline=force_offline
-                )
-                web_results.append(web_res)
-
-                working_messages.append(
+            asst_hist: Dict[str, Any] = {
+                "role": "assistant",
+                "content": str(assistant_msg.get("content") or ""),
+            }
+            if isinstance(assistant_msg.get("tool_calls"), list) and assistant_msg["tool_calls"]:
+                asst_hist["tool_calls"] = assistant_msg["tool_calls"]
+            working_messages.append(asst_hist)
+            if web_res.evidence_xml:
+                tool_payload = web_res.evidence_xml
+            else:
+                tool_payload = json.dumps(
                     {
-                        "role": "assistant",
-                        "content": str(assistant_msg.get("content") or ""),
-                    }
+                        "status": web_res.status,
+                        "circuit_state": web_res.circuit_state,
+                        "note": "Web search unavailable; answer cleanly using verified local knowledge.",
+                    },
+                    ensure_ascii=False,
                 )
-                if web_res.evidence_xml:
-                    tool_payload = web_res.evidence_xml
-                else:
-                    tool_payload = json.dumps(
-                        {
-                            "status": web_res.status,
-                            "circuit_state": web_res.circuit_state,
-                            "note": "Web search unavailable; answer cleanly using verified local knowledge.",
-                        },
-                        ensure_ascii=False,
-                    )
-                working_messages.append(
-                    {
-                        "role": "tool",
-                        "name": "web_search",
-                        "content": tool_payload,
-                    }
-                )
-                backend_payload["messages"] = working_messages
+            tool_hist: Dict[str, Any] = {
+                "role": "tool",
+                "name": "web_search",
+                "content": tool_payload,
+            }
+            if search_tc_id:
+                tool_hist["tool_call_id"] = search_tc_id
+            working_messages.append(tool_hist)
+            backend_payload["messages"] = working_messages
+            async with llm_sem:
                 resp_obj, served_node = await self._call_backend_chat(backend_payload)
 
         resp_obj, tool_guard_meta, tool_guard_hdr = normalize_and_guard_tool_calls(
-            resp_obj, req_body
+            resp_obj,
+            req_body,
+            block_destructive=self.config.block_destructive_tool_calls,
         )
         if tool_guard_meta.get("flagged_destructive"):
-            self.store.log_audit(
+            await asyncio.to_thread(
+                self.store.log_audit,
                 "tool_guard_destructive_flagged",
                 {
                     "flagged": tool_guard_meta["flagged_destructive"],
+                    "blocked": tool_guard_meta.get("blocked_destructive", []),
                     "context_bucket": context_bucket,
                 },
             )
@@ -743,16 +908,17 @@ class ModelBankServer:
         )
 
         if cache_eligible and self.config.response_cache_ttl_s > 0:
-            self.store.put_response_cache(
-                cache_key=cache_key,
-                prompt_preview=user_prompt,
-                effort=effort,
-                kb_version=kb_version,
-                response_obj={"body": final_obj, "headers": resp_headers},
-                ttl_s=self.config.response_cache_ttl_s,
+            await asyncio.to_thread(
+                self.store.put_response_cache,
+                cache_key,
+                user_prompt,
+                effort,
+                kb_version,
+                {"body": final_obj, "headers": resp_headers},
+                self.config.response_cache_ttl_s,
             )
 
-        wm = self.store.check_resource_watermarks()
+        wm = await asyncio.to_thread(self.store.check_resource_watermarks)
         if not wm["ram_pressure_active"] and not wm["disk_growth_frozen"]:
             ans_text = ""
             ch0 = (final_obj.get("choices") or [{}])[0]
@@ -782,6 +948,12 @@ class ModelBankServer:
         canonical_prompt = _canonicalize_messages(messages)
         model_name = str(req_body.get("model") or self.config.backend_model)
         temperature = float(req_body.get("temperature", 0.0) or 0.0)
+        if not math.isfinite(temperature):
+            return (
+                400,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"error": {"message": "'temperature' must be a finite number"}},
+            )
         bypass_cache = bool(req_body.get("bypass_cache", False))
         offline_only = self.config.notification_mode == "offline_only"
 
@@ -794,14 +966,33 @@ class ModelBankServer:
         cache_effort = f"{explicit_effort or 'auto'}|collab={collab_mode}"
         kb_top_k = max(self.config.kb_top_k, arm.kb_top_k) if self.config.kb_top_k > 0 else 0
         kb_version = self.store.get_kb_version()
+        opts = req_body.get("modelbank_options") if isinstance(req_body.get("modelbank_options"), dict) else {}
+        iso_fields = {
+            "tools": req_body.get("tools"),
+            "tool_choice": req_body.get("tool_choice"),
+            "response_format": req_body.get("response_format"),
+            "screen_size": opts.get("screen_size"),
+            "block_destructive": opts.get("block_destructive"),
+            "max_tokens": req_body.get("max_tokens"),
+            "max_completion_tokens": req_body.get("max_completion_tokens"),
+        }
+        extra_salt = hashlib.sha256(
+            json.dumps(iso_fields, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()
         cache_key = self.store.make_response_cache_key(
-            canonical_prompt, cache_effort, kb_version, model=model_name
+            canonical_prompt,
+            cache_effort,
+            kb_version,
+            model=model_name,
+            extra_salt=extra_salt,
         )
         cache_eligible = (temperature <= 0.3) and (not bypass_cache)
 
         # 1) Tier-0 RAMDisk -> Tier-1 NVMe Disk Response Cache Lookup
         if cache_eligible:
-            cached, tier = self.store.get_response_cache_with_tier(cache_key)
+            cached, tier = await asyncio.to_thread(
+                self.store.get_response_cache_with_tier, cache_key
+            )
             if cached is not None:
                 self.response_cache_hits += 1
                 if tier == "ram_response":
@@ -864,10 +1055,11 @@ class ModelBankServer:
                 out_hdrs = dict(hdrs)
                 out_hdrs["X-ModelBank-Single-Flight"] = "leader"
                 return 200, out_hdrs, copy.deepcopy(body)
-            except Exception as exc:
+            except BaseException as exc:
                 if not leader_fut.done():
                     leader_fut.set_exception(exc)
-                    leader_fut.exception()
+                    if not leader_fut.cancelled():
+                        leader_fut.exception()
                 raise
             finally:
                 self._inflight.pop(cache_key, None)
@@ -903,6 +1095,8 @@ class ModelBankServer:
         )
         arm_id = str(req_body.get("arm_id") or "balanced_kb")
         latency_ms = float(req_body.get("latency_ms", 0.0) or 0.0)
+        if not math.isfinite(latency_ms) or latency_ms < 0.0:
+            return 400, {}, {"error": {"message": "'latency_ms' must be a finite non-negative number"}}
         effort = str(req_body.get("effort") or "high")
 
         if not prompt:
@@ -1045,6 +1239,12 @@ class ModelBankServer:
                 {},
                 {"error": {"message": "Provide a KB item or non-empty 'items' list"}},
             )
+        if len(items) > _MAX_KB_BATCH_SIZE:
+            return (
+                400,
+                {},
+                {"error": {"message": f"KB batch exceeds max size ({_MAX_KB_BATCH_SIZE})"}},
+            )
 
         ingested_ids: List[int] = []
         for item in items:
@@ -1054,14 +1254,22 @@ class ModelBankServer:
                     {},
                     {"error": {"message": "Each KB item must include 'content'"}},
                 )
-            exp_id = self.store.upsert_experience(
-                category=str(item.get("category") or "enterprise_kb"),
-                title=str(item.get("title") or "private_fact"),
-                content=str(item.get("content") or ""),
-                keywords=str(item.get("keywords") or ""),
-                source=str(item.get("source") or "admin_kb"),
-                confidence=float(item.get("confidence", 0.95)),
-                supersede_existing=bool(item.get("supersede_existing", True)),
+            conf_f = float(item.get("confidence", 0.95))
+            if not math.isfinite(conf_f):
+                return (
+                    400,
+                    {},
+                    {"error": {"message": "KB item 'confidence' must be finite"}},
+                )
+            exp_id = await asyncio.to_thread(
+                self.store.upsert_experience,
+                str(item.get("category") or "enterprise_kb"),
+                str(item.get("title") or "private_fact"),
+                str(item.get("content") or ""),
+                str(item.get("keywords") or ""),
+                str(item.get("source") or "admin_kb"),
+                conf_f,
+                bool(item.get("supersede_existing", True)),
             )
             ingested_ids.append(exp_id)
 
@@ -1089,15 +1297,20 @@ class ModelBankServer:
                 {},
                 {"error": {"message": "'node_id' and 'base_url' are required"}},
             )
+        weight_f = float(req_body.get("weight", 1.0))
+        if not math.isfinite(weight_f) or weight_f <= 0.0:
+            return 400, {}, {"error": {"message": "'weight' must be finite and > 0"}}
+        max_conc = max(1, min(4096, int(req_body.get("max_concurrent", self.config.max_concurrent_llm))))
         node = BackendNode(
             node_id=node_id,
             base_url=base_url,
             backend_type=str(req_body.get("backend_type") or "custom"),
-            weight=float(req_body.get("weight", 1.0)),
-            max_concurrent=int(req_body.get("max_concurrent", self.config.max_concurrent_llm)),
+            weight=weight_f,
+            max_concurrent=max_conc,
             api_key=str(req_body.get("api_key") or ""),
             model=str(req_body.get("model") or ""),
             enabled=bool(req_body.get("enabled", True)),
+            allow_private=self.config.allow_private_backends,
         )
         replace = bool(req_body.get("replace", False))
         self.backend_pool.add_node(node, replace=replace)
@@ -1170,6 +1383,61 @@ class ModelBankServer:
         }
 
     # ------------------------------------------------------------------
+    # Admin Auth & Safe CORS Helpers
+    # ------------------------------------------------------------------
+    def _check_admin_auth(self, headers: Dict[str, str]) -> bool:
+        """Verify Bearer / X-ModelBank-Admin-Key using constant-time hmac.compare_digest."""
+        expected = self.config.admin_api_key
+        if not expected:
+            return True
+        candidate = (headers.get("x-modelbank-admin-key") or "").strip()
+        if not candidate:
+            auth_hdr = (headers.get("authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                candidate = auth_hdr[7:].strip()
+        if not candidate:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+    def _cors_headers(self, origin: str, path: str) -> Dict[str, str]:
+        """Never emit wildcard '*' CORS (especially on /v1/modelbank/*); allow only configured or same-origin loopback."""
+        clean_origin = (origin or "").strip()
+        if not clean_origin or has_control_chars(clean_origin):
+            return {}
+        is_admin_route = path.startswith("/v1/modelbank/")
+        allowed_raw = (self.config.cors_allow_origins or "").strip()
+        allowed_list = [
+            item.strip().rstrip("/")
+            for item in allowed_raw.split(",")
+            if item.strip()
+        ]
+        norm_origin = clean_origin.rstrip("/")
+        matched = False
+        if norm_origin in allowed_list:
+            matched = True
+        else:
+            try:
+                po = urllib.parse.urlparse(norm_origin)
+                o_host = (po.hostname or "").lower()
+                if (
+                    po.scheme == "http"
+                    and o_host in _LOOPBACK_HOSTS
+                    and (po.port == self.bound_port or (not is_admin_route and po.port is not None))
+                ):
+                    matched = True
+            except Exception:
+                matched = False
+
+        if not matched:
+            return {"Vary": "Origin"} if not is_admin_route else {}
+        return {
+            "Access-Control-Allow-Origin": norm_origin,
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ModelBank-Admin-Key",
+            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+            "Vary": "Origin",
+        }
+
+    # ------------------------------------------------------------------
     # Pure-Stdlib Asyncio HTTP/1.1 Connection Handler
     # ------------------------------------------------------------------
     @staticmethod
@@ -1189,12 +1457,14 @@ class ModelBankServer:
             "Content-Type": content_type,
             "Content-Length": str(len(body)),
             "Connection": "keep-alive" if keep_alive else "close",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
-            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+            "X-Content-Type-Options": "nosniff",
         }
         if extra_headers:
-            headers.update(extra_headers)
+            for k, v in extra_headers.items():
+                sk = str(k)
+                sv = str(v)
+                if not has_control_chars(sk) and not has_control_chars(sv):
+                    headers[sk] = sv
         head = (
             f"HTTP/1.1 {status_code} {reason}\r\n"
             + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
@@ -1228,17 +1498,19 @@ class ModelBankServer:
         payload: Dict[str, Any],
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Emit standard /v1/chat/completions Server-Sent Events stream for IDE/WebUI clients."""
+        """Emit standard /v1/chat/completions SSE stream (including indexed delta.tool_calls + periodic drain)."""
         headers = {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache",
             "Connection": "close",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
-            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+            "X-Content-Type-Options": "nosniff",
         }
         if extra_headers:
-            headers.update(extra_headers)
+            for k, v in extra_headers.items():
+                sk = str(k)
+                sv = str(v)
+                if not has_control_chars(sk) and not has_control_chars(sv):
+                    headers[sk] = sv
         head = (
             "HTTP/1.1 200 OK\r\n"
             + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
@@ -1251,8 +1523,9 @@ class ModelBankServer:
         created = int(payload.get("created") or time.time())
         ch0 = (payload.get("choices") or [{}])[0]
         msg = ch0.get("message") or {}
-        content = str(msg.get("content") or "")
+        content = str(msg.get("content") or "") if msg.get("content") is not None else ""
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
         finish_reason = ch0.get("finish_reason") or "stop"
 
         def _chunk(
@@ -1272,11 +1545,40 @@ class ModelBankServer:
             return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
 
         writer.write(_chunk({"role": "assistant", "content": ""}))
+        chunks_written = 1
+
         if reasoning:
             for i in range(0, len(reasoning), 96):
                 writer.write(_chunk({"reasoning_content": reasoning[i : i + 96]}))
-        for i in range(0, len(content), 96):
-            writer.write(_chunk({"content": content[i : i + 96]}))
+                chunks_written += 1
+                if chunks_written % 8 == 0:
+                    await writer.drain()
+        if content:
+            for i in range(0, len(content), 96):
+                writer.write(_chunk({"content": content[i : i + 96]}))
+                chunks_written += 1
+                if chunks_written % 8 == 0:
+                    await writer.drain()
+        if tool_calls:
+            for tc_idx, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                delta_tc: Dict[str, Any] = {
+                    "index": tc_idx,
+                    "type": str(tc.get("type") or "function"),
+                    "function": {
+                        "name": str(fn.get("name") or ""),
+                        "arguments": str(fn.get("arguments") or "{}"),
+                    },
+                }
+                if tc.get("id"):
+                    delta_tc["id"] = str(tc["id"])
+                writer.write(_chunk({"tool_calls": [delta_tc]}))
+                chunks_written += 1
+                if chunks_written % 8 == 0:
+                    await writer.drain()
+
         writer.write(_chunk({}, fin=finish_reason, meta=payload.get("modelbank_meta")))
         writer.write(b"data: [DONE]\n\n")
         await writer.drain()
@@ -1284,12 +1586,16 @@ class ModelBankServer:
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        MAX_REQ_BYTES = 4 * 1024 * 1024  # 4 MB DoS guard
         try:
             while True:
                 try:
-                    req_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+                    req_line = await asyncio.wait_for(reader.readline(), timeout=HTTP_READ_TIMEOUT_S)
                 except asyncio.TimeoutError:
+                    break
+                except asyncio.LimitOverrunError:
+                    await self._send_http_response(
+                        writer, 431, {"error": {"message": "Request line exceeds limit"}}
+                    )
                     break
                 if not req_line:
                     break
@@ -1298,7 +1604,7 @@ class ModelBankServer:
                 if not line_str:
                     continue
                 parts = line_str.split(" ")
-                if len(parts) < 2:
+                if len(parts) < 2 or len(parts) > 3:
                     await self._send_http_response(
                         writer, 400, {"error": {"message": "Malformed HTTP request line"}}
                     )
@@ -1312,14 +1618,99 @@ class ModelBankServer:
                 query_params = urllib.parse.parse_qs(parsed_url.query)
 
                 headers: Dict[str, str] = {}
+                content_length_values: List[str] = []
+                transfer_encoding_values: List[str] = []
+                header_count = 0
+                header_bytes = 0
+                header_error: Optional[Tuple[int, str]] = None
+
                 while True:
-                    hline = await reader.readline()
-                    if not hline or hline in (b"\r\n", b"\n"):
+                    try:
+                        hline = await asyncio.wait_for(
+                            reader.readline(), timeout=HTTP_READ_TIMEOUT_S
+                        )
+                    except asyncio.TimeoutError:
+                        header_error = (408, "Header read timeout")
                         break
-                    decoded = hline.decode("latin-1").strip()
-                    if ":" in decoded:
-                        k, v = decoded.split(":", 1)
-                        headers[k.strip().lower()] = v.strip()
+                    except asyncio.LimitOverrunError:
+                        header_error = (431, "Header line exceeds size limit")
+                        break
+                    if not hline:
+                        header_error = (400, "Unexpected EOF in headers")
+                        break
+                    if hline in (b"\r\n", b"\n"):
+                        break
+                    header_count += 1
+                    header_bytes += len(hline)
+                    if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
+                        header_error = (431, "Request headers exceed safety limits")
+                        break
+                    decoded = hline.decode("latin-1").rstrip("\r\n")
+                    if ":" not in decoded:
+                        header_error = (400, "Malformed HTTP header line")
+                        break
+                    raw_k, raw_v = decoded.split(":", 1)
+                    if not raw_k or any(c.isspace() or ord(c) < 0x20 for c in raw_k):
+                        header_error = (400, "Invalid HTTP header name")
+                        break
+                    if "\x00" in raw_v or "\r" in raw_v or "\n" in raw_v:
+                        header_error = (400, "Invalid control character in HTTP header value")
+                        break
+                    hk = raw_k.lower()
+                    hv = raw_v.strip()
+                    if hk == "content-length":
+                        content_length_values.append(hv)
+                    elif hk == "transfer-encoding":
+                        transfer_encoding_values.append(hv)
+                    headers[hk] = hv
+
+                if header_error is not None:
+                    await self._send_http_response(
+                        writer, header_error[0], {"error": {"message": header_error[1]}}
+                    )
+                    break
+
+                # Smuggling checks: reject TE+CL, duplicate conflicting CL, non-digit/negative CL
+                if transfer_encoding_values and content_length_values:
+                    await self._send_http_response(
+                        writer,
+                        400,
+                        {"error": {"message": "Ambiguous Transfer-Encoding and Content-Length"}},
+                    )
+                    break
+
+                cl_int: Optional[int] = None
+                if content_length_values:
+                    uniq_cl = set(content_length_values)
+                    if len(uniq_cl) > 1:
+                        await self._send_http_response(
+                            writer, 400, {"error": {"message": "Conflicting Content-Length headers"}}
+                        )
+                        break
+                    cl_str = content_length_values[0]
+                    if not (cl_str.isascii() and cl_str.isdigit()):
+                        await self._send_http_response(
+                            writer, 400, {"error": {"message": "Invalid Content-Length header"}}
+                        )
+                        break
+                    cl_int = int(cl_str)
+                    if cl_int > MAX_REQ_BYTES:
+                        await self._send_http_response(
+                            writer,
+                            413,
+                            {"error": {"message": f"Request exceeds {MAX_REQ_BYTES} byte limit"}},
+                        )
+                        break
+
+                use_chunked = False
+                if transfer_encoding_values:
+                    te_norm = ",".join(v.lower() for v in transfer_encoding_values).strip()
+                    if te_norm != "chunked":
+                        await self._send_http_response(
+                            writer, 400, {"error": {"message": "Unsupported Transfer-Encoding"}}
+                        )
+                        break
+                    use_chunked = True
 
                 conn_hdr = headers.get("connection", "").lower()
                 keep_alive = (
@@ -1328,20 +1719,34 @@ class ModelBankServer:
                 )
 
                 raw_body = b""
-                te = headers.get("transfer-encoding", "").lower()
-                if "chunked" in te:
-                    raw_body = await _read_chunked_body(reader)
-                elif "content-length" in headers:
-                    cl = int(headers["content-length"])
-                    if cl > MAX_REQ_BYTES:
-                        await self._send_http_response(
-                            writer,
-                            413,
-                            {"error": {"message": f"Request exceeds {MAX_REQ_BYTES} byte limit"}},
+                try:
+                    if use_chunked:
+                        raw_body = await asyncio.wait_for(
+                            _read_chunked_body(reader, max_bytes=MAX_REQ_BYTES),
+                            timeout=HTTP_READ_TIMEOUT_S,
                         )
-                        break
-                    if cl > 0:
-                        raw_body = await reader.readexactly(cl)
+                    elif cl_int is not None and cl_int > 0:
+                        raw_body = await asyncio.wait_for(
+                            reader.readexactly(cl_int),
+                            timeout=HTTP_READ_TIMEOUT_S,
+                        )
+                except asyncio.TimeoutError:
+                    await self._send_http_response(
+                        writer, 408, {"error": {"message": "Request body read timeout"}}
+                    )
+                    break
+                except _PayloadTooLargeError as exc:
+                    await self._send_http_response(
+                        writer, 413, {"error": {"message": str(exc)}}
+                    )
+                    break
+                except ValueError as exc:
+                    await self._send_http_response(
+                        writer, 400, {"error": {"message": str(exc)}}
+                    )
+                    break
+
+                cors_hdrs = self._cors_headers(headers.get("origin", ""), path)
 
                 # Static Control Plane UI & Theme CSS routes
                 if method == "GET" and path in ("/", "/ui"):
@@ -1354,7 +1759,7 @@ class ModelBankServer:
                         status_code=200,
                         body=html_doc,
                         content_type="text/html; charset=utf-8",
-                        extra_headers={"X-ModelBank-Mode": self.config.notification_mode},
+                        extra_headers={"X-ModelBank-Mode": self.config.notification_mode, **cors_hdrs},
                         keep_alive=keep_alive,
                     )
                     if not keep_alive:
@@ -1368,31 +1773,43 @@ class ModelBankServer:
                         status_code=200,
                         body=css_bytes,
                         content_type="text/css; charset=utf-8",
-                        extra_headers={"X-ModelBank-Mode": self.config.notification_mode},
+                        extra_headers={"X-ModelBank-Mode": self.config.notification_mode, **cors_hdrs},
                         keep_alive=keep_alive,
                     )
                     if not keep_alive:
                         break
                     continue
 
-                wants_stream = False
-                if method == "POST" and path == "/v1/chat/completions" and raw_body:
+                # Parse JSON body ONCE per request
+                parsed_body: Optional[Dict[str, Any]] = None
+                parse_error: Optional[str] = None
+                if method == "POST" and raw_body:
                     try:
-                        wants_stream = bool(json.loads(raw_body.decode("utf-8")).get("stream"))
-                    except Exception:
-                        wants_stream = False
+                        loaded = json.loads(raw_body.decode("utf-8"))
+                        if not isinstance(loaded, dict):
+                            parse_error = "JSON body must be an object"
+                        else:
+                            parsed_body = loaded
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        parse_error = f"Invalid JSON payload: {exc}"
+
+                wants_stream = bool(
+                    method == "POST"
+                    and path == "/v1/chat/completions"
+                    and isinstance(parsed_body, dict)
+                    and parsed_body.get("stream")
+                )
 
                 self._active_requests += 1
                 try:
-                    status_code, extra_hdrs, resp_payload = await self._dispatch(
-                        method, path, query_params, raw_body
-                    )
-                except json.JSONDecodeError as exc:
-                    status_code = 400
-                    extra_hdrs = {}
-                    resp_payload = {
-                        "error": {"message": f"Invalid JSON payload: {exc}"}
-                    }
+                    if parse_error is not None:
+                        status_code = 400
+                        extra_hdrs = {}
+                        resp_payload = {"error": {"message": parse_error}}
+                    else:
+                        status_code, extra_hdrs, resp_payload = await self._dispatch(
+                            method, path, query_params, parsed_body or {}, headers
+                        )
                 except ValueError as exc:
                     status_code = 400
                     extra_hdrs = {}
@@ -1400,15 +1817,21 @@ class ModelBankServer:
                 except Exception as exc:
                     status_code = 502
                     extra_hdrs = {"X-ModelBank-Mode": self.config.notification_mode}
+                    await asyncio.to_thread(
+                        self.store.log_audit,
+                        "http_upstream_error",
+                        {"path": path, "error_type": type(exc).__name__, "detail": str(exc)[:240]},
+                    )
                     resp_payload = {
-                        "error": {"message": f"Upstream error: {type(exc).__name__}: {exc}"}
+                        "error": {"message": f"Upstream backend error ({type(exc).__name__})"}
                     }
                 finally:
                     self._active_requests -= 1
 
+                merged_hdrs = {**cors_hdrs, **extra_hdrs}
                 if wants_stream and status_code == 200:
                     await self._send_sse_completion(
-                        writer, resp_payload, extra_headers=extra_hdrs
+                        writer, resp_payload, extra_headers=merged_hdrs
                     )
                     break
 
@@ -1416,7 +1839,7 @@ class ModelBankServer:
                     writer,
                     status_code,
                     resp_payload,
-                    extra_headers=extra_hdrs,
+                    extra_headers=merged_hdrs,
                     keep_alive=keep_alive,
                 )
                 if not keep_alive:
@@ -1435,8 +1858,10 @@ class ModelBankServer:
         method: str,
         path: str,
         query_params: Dict[str, List[str]],
-        raw_body: bytes,
+        body: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        hdrs = headers or {}
         if method == "OPTIONS":
             return 200, {}, {"status": "ok"}
 
@@ -1456,10 +1881,11 @@ class ModelBankServer:
             )
 
         if method == "GET" and path == "/v1/modelbank/status":
+            status_payload = await asyncio.to_thread(self.get_status_payload)
             return (
                 200,
                 {"X-ModelBank-Mode": self.config.notification_mode},
-                self.get_status_payload(),
+                status_payload,
             )
 
         if method == "GET" and path == "/v1/modelbank/collaborator":
@@ -1473,19 +1899,21 @@ class ModelBankServer:
             )
 
         if method == "POST" and path == "/v1/chat/completions":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             return await self.handle_chat_completions(body)
 
         if method == "POST" and path == "/v1/images/generations":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             return await self.handle_media_generation("image_gen", body)
 
         if method == "POST" and path == "/v1/videos/generations":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             return await self.handle_media_generation("video_gen", body)
 
         if method == "POST" and path == "/v1/modelbank/feedback":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
             return await self.handle_feedback(body)
 
         if method == "GET" and path == "/v1/modelbank/backends":
@@ -1500,16 +1928,29 @@ class ModelBankServer:
             )
 
         if method == "POST" and path == "/v1/modelbank/backends":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
             return await self.handle_add_backend(body)
 
         if method == "DELETE" and path.startswith("/v1/modelbank/backends/"):
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
             node_id = urllib.parse.unquote(path[len("/v1/modelbank/backends/") :]).strip("/")
             if not node_id:
                 return 400, {}, {"error": {"message": "Missing node_id in URL path"}}
             timeout_override: Optional[float] = None
             if "timeout_s" in query_params and query_params["timeout_s"]:
                 timeout_override = float(query_params["timeout_s"][0])
+                if not math.isfinite(timeout_override) or timeout_override <= 0.0:
+                    return 400, {}, {"error": {"message": "'timeout_s' must be finite and > 0"}}
             return await self.handle_remove_backend(node_id, timeout_s=timeout_override)
 
         if method == "GET" and path == "/v1/modelbank/experts":
@@ -1524,22 +1965,32 @@ class ModelBankServer:
             )
 
         if method == "POST" and path == "/v1/modelbank/experts":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
             if not body.get("name") or not body.get("modality"):
                 return (
                     400,
                     {},
                     {"error": {"message": "Expert requires 'name' and 'modality'"}},
                 )
+            exp_timeout = float(body.get("timeout_s", 30.0))
+            if not math.isfinite(exp_timeout) or exp_timeout <= 0.0 or exp_timeout > 300.0:
+                return 400, {}, {"error": {"message": "Expert 'timeout_s' must be finite in (0, 300]"}}
+            exp_conc = max(1, min(64, int(body.get("max_concurrent", 4))))
             spec = ExpertSpec(
                 name=str(body["name"]),
                 modality=str(body["modality"]),
-                description=str(body.get("description") or ""),
+                description=str(body.get("description") or "")[:500],
                 endpoint_url=str(body.get("endpoint_url") or ""),
-                timeout_s=float(body.get("timeout_s", 30.0)),
-                max_concurrent=int(body.get("max_concurrent", 4)),
+                timeout_s=exp_timeout,
+                max_concurrent=exp_conc,
                 fallback_strategy=str(body.get("fallback_strategy") or "native_programmatic"),
                 enabled=bool(body.get("enabled", True)),
+                allow_private=self.config.allow_private_backends,
             )
             self.omni_experts.register_expert(spec)
             return (
@@ -1549,7 +2000,12 @@ class ModelBankServer:
             )
 
         if method == "POST" and path == "/v1/modelbank/kb":
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
             return await self.handle_kb_ingest(body)
 
         return 404, {}, {"error": {"message": f"Not found: {method} {path}"}}

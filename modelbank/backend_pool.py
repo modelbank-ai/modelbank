@@ -8,12 +8,12 @@ llama.cpp, or custom Chat Completions backends) live with zero downtime.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .config import VALID_BACKEND_TYPES
+from .config import VALID_BACKEND_TYPES, has_control_chars, validate_outbound_url
 
 
 @dataclass
@@ -28,6 +28,7 @@ class BackendNode:
     api_key: str = ""
     model: str = ""
     enabled: bool = True
+    allow_private: bool = True
     draining: bool = False
     inflight: int = 0
     circuit_state: str = "CLOSED"  # CLOSED | OPEN | HALF_OPEN
@@ -37,19 +38,23 @@ class BackendNode:
     total_errors: int = 0
     last_error: Optional[str] = None
     added_at: float = field(default_factory=time.time)
+    _half_open_probe_active: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         self.node_id = str(self.node_id or "").strip()
         if not self.node_id:
             raise ValueError("node_id must be a non-empty string")
-        if "/" in self.node_id or " " in self.node_id:
-            raise ValueError("node_id must not contain '/' or spaces")
-        self.base_url = str(self.base_url or "").strip().rstrip("/")
-        parsed = urllib.parse.urlparse(self.base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(
-                f"Invalid base_url={self.base_url!r}; expected http:// or https:// URL"
-            )
+        if "/" in self.node_id or " " in self.node_id or ".." in self.node_id or has_control_chars(self.node_id):
+            raise ValueError("node_id must not contain '/', '..', spaces, or control characters")
+        if has_control_chars(self.api_key):
+            raise ValueError("api_key must not contain CR/LF or control characters")
+        if has_control_chars(self.model):
+            raise ValueError("model must not contain CR/LF or control characters")
+        self.base_url = validate_outbound_url(
+            str(self.base_url or "").strip().rstrip("/"),
+            allow_private=self.allow_private,
+            resolve_dns=True,
+        ).rstrip("/")
         self.backend_type = str(self.backend_type or "custom").strip().lower()
         if self.backend_type not in VALID_BACKEND_TYPES:
             raise ValueError(
@@ -57,8 +62,8 @@ class BackendNode:
                 f"expected one of {VALID_BACKEND_TYPES}"
             )
         self.weight = float(self.weight)
-        if self.weight <= 0.0:
-            raise ValueError("weight must be > 0")
+        if not math.isfinite(self.weight) or self.weight <= 0.0:
+            raise ValueError("weight must be finite and > 0")
         self.max_concurrent = int(self.max_concurrent)
         if self.max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -104,7 +109,7 @@ class HotPlugBackendPool:
         self.cb_recovery_timeout_s = max(0.05, float(cb_recovery_timeout_s))
         self._audit_callback = audit_callback
         self._nodes: Dict[str, BackendNode] = {}
-        self._drain_events: Dict[str, asyncio.Event] = {}
+        self._drain_events: Dict[int, asyncio.Event] = {}
 
     def _audit(self, event_type: str, details: Dict[str, Any]) -> None:
         if self._audit_callback is not None:
@@ -118,10 +123,14 @@ class HotPlugBackendPool:
 
     def add_node(self, node: BackendNode, replace: bool = False) -> BackendNode:
         """Hot-add a backend node into the live routing pool."""
-        if node.node_id in self._nodes and not replace:
+        existing = self._nodes.get(node.node_id)
+        if existing is not None and not replace:
             raise ValueError(f"Backend node '{node.node_id}' already exists")
+        if existing is not None and existing is not node:
+            old_ev = self._drain_events.pop(id(existing), None)
+            if old_ev is not None:
+                old_ev.set()
         self._nodes[node.node_id] = node
-        self._drain_events.pop(node.node_id, None)
         self._audit(
             "backend_node_added",
             {
@@ -146,7 +155,7 @@ class HotPlugBackendPool:
     def pick_node(
         self, exclude_ids: Optional[Set[str]] = None
     ) -> Optional[BackendNode]:
-        """Select the best healthy node via least-inflight weighted routing."""
+        """Select the best healthy node via least-inflight weighted routing (single-probe HALF_OPEN gate)."""
         excluded = exclude_ids or set()
         candidates: List[Tuple[Tuple[float, float, str], BackendNode]] = []
         saturated_fallback: List[Tuple[Tuple[float, float, str], BackendNode]] = []
@@ -159,8 +168,9 @@ class HotPlugBackendPool:
             eff_state = node.effective_circuit_state(self.cb_recovery_timeout_s)
             if eff_state == "OPEN":
                 continue
-            if eff_state == "HALF_OPEN" and node.circuit_state == "OPEN":
-                node.circuit_state = "HALF_OPEN"
+            if eff_state == "HALF_OPEN":
+                if node._half_open_probe_active:
+                    continue
 
             # Weighted least-inflight primary score, weighted request balance tie-breaker
             score = (
@@ -184,25 +194,48 @@ class HotPlugBackendPool:
     def acquire_node(
         self, exclude_ids: Optional[Set[str]] = None
     ) -> Optional[BackendNode]:
-        """Atomically pick a node and reserve one in-flight slot."""
+        """Atomically pick a node and reserve one in-flight slot (and single HALF_OPEN probe lock)."""
         node = self.pick_node(exclude_ids=exclude_ids)
         if node is None:
             return None
+        eff_state = node.effective_circuit_state(self.cb_recovery_timeout_s)
+        if eff_state == "HALF_OPEN":
+            node.circuit_state = "HALF_OPEN"
+            node._half_open_probe_active = True
         node.inflight += 1
         node.total_requests += 1
         return node
+
+    def release_node_cancelled(
+        self,
+        node_id: str,
+        node_ref: Optional[BackendNode] = None,
+    ) -> None:
+        """Release an in-flight slot on client cancellation WITHOUT tripping the circuit breaker."""
+        node = node_ref if node_ref is not None else self._nodes.get(node_id)
+        if node is None:
+            return
+        node.inflight = max(0, node.inflight - 1)
+        node._half_open_probe_active = False
+        if node.inflight == 0:
+            ev = self._drain_events.get(id(node))
+            if ev is not None:
+                ev.set()
 
     def release_node(
         self,
         node_id: str,
         success: bool = True,
         error: Optional[str] = None,
+        node_ref: Optional[BackendNode] = None,
     ) -> None:
         """Release an in-flight slot, update per-node circuit breaker, and signal drainers."""
-        node = self._nodes.get(node_id)
+        node = node_ref if node_ref is not None else self._nodes.get(node_id)
         if node is None:
             return
         node.inflight = max(0, node.inflight - 1)
+        was_half_open_probe = node._half_open_probe_active
+        node._half_open_probe_active = False
 
         if success:
             old_state = node.circuit_state
@@ -220,6 +253,7 @@ class HotPlugBackendPool:
             node.last_error = error or "backend_error"
             if (
                 node.circuit_state == "HALF_OPEN"
+                or was_half_open_probe
                 or node.failure_count >= self.cb_failure_threshold
             ):
                 was = node.circuit_state
@@ -236,7 +270,7 @@ class HotPlugBackendPool:
                     )
 
         if node.inflight == 0:
-            ev = self._drain_events.get(node_id)
+            ev = self._drain_events.get(id(node))
             if ev is not None:
                 ev.set()
 
@@ -245,35 +279,37 @@ class HotPlugBackendPool:
         node_id: str,
         timeout_s: float = 30.0,
     ) -> Dict[str, Any]:
-        """Mark draining=True, wait for active in-flight requests to hit 0, then remove cleanly."""
-        node = self._nodes.get(node_id)
-        if node is None:
+        """Mark draining=True, wait for active in-flight requests to hit 0, then remove cleanly (identity-safe)."""
+        target_node = self._nodes.get(node_id)
+        if target_node is None:
             raise KeyError(f"Backend node '{node_id}' not found")
+        wait_timeout = float(timeout_s)
+        if not math.isfinite(wait_timeout) or wait_timeout <= 0.0:
+            raise ValueError("drain timeout_s must be finite and > 0")
 
         t0 = time.perf_counter()
-        node.draining = True
-        initial_inflight = node.inflight
+        target_node.draining = True
+        initial_inflight = target_node.inflight
+        node_key = id(target_node)
 
-        ev = self._drain_events.get(node_id)
+        ev = self._drain_events.get(node_key)
         if ev is None:
             ev = asyncio.Event()
-            self._drain_events[node_id] = ev
+            self._drain_events[node_key] = ev
 
-        if node.inflight == 0:
+        if target_node.inflight == 0:
             ev.set()
         else:
-            ev.clear()
-            if node.inflight == 0:
-                ev.set()
-            else:
-                try:
-                    await asyncio.wait_for(ev.wait(), timeout=float(timeout_s))
-                except asyncio.TimeoutError:
-                    pass
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                pass
 
-        remaining = node.inflight
-        self._nodes.pop(node_id, None)
-        self._drain_events.pop(node_id, None)
+        remaining = target_node.inflight
+        if self._nodes.get(node_id) is target_node:
+            self._nodes.pop(node_id, None)
+        if self._drain_events.get(node_key) is ev:
+            self._drain_events.pop(node_key, None)
         wait_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         report = {

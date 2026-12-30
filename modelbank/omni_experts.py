@@ -21,12 +21,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, Dict, List, Optional
 
+from .config import has_control_chars, make_safe_urllib_opener, validate_outbound_url
 from .storage import DiskEvolveStore
+
+_MAX_EXPERT_RESP_BYTES = 4 * 1024 * 1024
 
 
 @dataclass
@@ -41,6 +45,25 @@ class ExpertSpec:
     max_concurrent: int = 4
     fallback_strategy: str = "native_programmatic"
     enabled: bool = True
+    allow_private: bool = True
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name or "").strip()
+        self.modality = str(self.modality or "").strip()
+        if not self.name or has_control_chars(self.name):
+            raise ValueError("Expert name must be non-empty without control chars")
+        if not self.modality or has_control_chars(self.modality):
+            raise ValueError("Expert modality must be non-empty without control chars")
+        self.timeout_s = float(self.timeout_s)
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0.0:
+            raise ValueError("Expert timeout_s must be finite and > 0")
+        self.max_concurrent = max(1, min(128, int(self.max_concurrent)))
+        if self.endpoint_url:
+            self.endpoint_url = validate_outbound_url(
+                self.endpoint_url,
+                allow_private=self.allow_private,
+                resolve_dns=True,
+            )
 
 
 @dataclass
@@ -90,6 +113,7 @@ class _ExpertRuntime:
         self._state: str = "CLOSED"
         self._failures: int = 0
         self._opened_at: float = 0.0
+        self._half_open_probe_active: bool = False
         self.invocations: int = 0
         self.cache_hits: int = 0
         self.fallbacks: int = 0
@@ -137,11 +161,13 @@ class OmniExpertCoordinator:
         cache_ttl_s: int = 3600,
         cb_failure_threshold: int = 3,
         cb_recovery_timeout_s: float = 30.0,
+        allow_private_backends: bool = True,
     ) -> None:
         self.store = store
         self.cache_ttl_s = int(cache_ttl_s)
         self.cb_failure_threshold = int(cb_failure_threshold)
         self.cb_recovery_timeout_s = float(cb_recovery_timeout_s)
+        self.allow_private_backends = bool(allow_private_backends)
         self._experts: Dict[str, _ExpertRuntime] = {}
         self.register_defaults()
 
@@ -188,6 +214,12 @@ class OmniExpertCoordinator:
         handler: Optional[ExpertCallable] = None,
     ) -> None:
         """Hot-register or replace a specialist expert (HTTP endpoint or local async callable)."""
+        if spec.endpoint_url:
+            spec.endpoint_url = validate_outbound_url(
+                spec.endpoint_url,
+                allow_private=self.allow_private_backends and spec.allow_private,
+                resolve_dns=True,
+            )
         self._experts[spec.name] = _ExpertRuntime(
             spec=spec,
             handler=handler,
@@ -210,15 +242,26 @@ class OmniExpertCoordinator:
         return "omni_" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _post_http_sync(url: str, payload: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+    def _post_http_sync(
+        url: str,
+        payload: Dict[str, Any],
+        timeout_s: float,
+        allow_private: bool = True,
+        max_resp_bytes: int = _MAX_EXPERT_RESP_BYTES,
+    ) -> Dict[str, Any]:
+        safe_url = validate_outbound_url(url, allow_private=allow_private, resolve_dns=True)
+        opener = make_safe_urllib_opener(allow_private=allow_private, block_redirects=True)
         req = urllib.request.Request(
-            url,
+            safe_url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read(max_resp_bytes + 1)
+            if len(raw) > max_resp_bytes:
+                raise ValueError(f"Expert response exceeds {max_resp_bytes} byte limit")
+            return json.loads(raw.decode("utf-8"))
 
     async def invoke(
         self,
@@ -226,7 +269,7 @@ class OmniExpertCoordinator:
         args: Dict[str, Any],
         bypass_cache: bool = False,
     ) -> ExpertInvocationResult:
-        """Invoke any registered specialist expert with disk cache + bulkhead + circuit breaker. NEVER raises."""
+        """Invoke any registered specialist expert with disk cache + bulkhead + single-probe circuit breaker."""
         t0 = time.perf_counter()
         rt = self._experts.get(expert_name)
         if rt is None:
@@ -242,7 +285,7 @@ class OmniExpertCoordinator:
         ckey = self._make_cache_key(expert_name, args)
 
         if not bypass_cache and self.cache_ttl_s > 0:
-            cached = self.store.get_response_cache(ckey)
+            cached = await asyncio.to_thread(self.store.get_response_cache, ckey)
             if cached is not None:
                 rt.cache_hits += 1
                 return ExpertInvocationResult(
@@ -256,9 +299,19 @@ class OmniExpertCoordinator:
                 )
 
         cb = rt.circuit_state
-        if (not rt.spec.enabled) or (rt.handler is None and not rt.spec.endpoint_url) or cb == "OPEN":
+        if (
+            (not rt.spec.enabled)
+            or (rt.handler is None and not rt.spec.endpoint_url)
+            or cb == "OPEN"
+            or (cb == "HALF_OPEN" and rt._half_open_probe_active)
+        ):
             rt.fallbacks += 1
-            reason = "circuit_open" if cb == "OPEN" else "expert_unattached"
+            if cb == "OPEN":
+                reason = "circuit_open"
+            elif cb == "HALF_OPEN":
+                reason = "circuit_half_open_probing"
+            else:
+                reason = "expert_unattached"
             return ExpertInvocationResult(
                 expert=expert_name,
                 modality=rt.spec.modality,
@@ -269,6 +322,11 @@ class OmniExpertCoordinator:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 note=f"{reason}: {_FALLBACK_GUIDANCE.get(rt.spec.modality, 'Degrade to native conductor reasoning.')}",
             )
+
+        is_probe = cb == "HALF_OPEN"
+        if is_probe:
+            rt._state = "HALF_OPEN"
+            rt._half_open_probe_active = True
 
         try:
             async with rt.get_sem():
@@ -281,18 +339,21 @@ class OmniExpertCoordinator:
                             rt.spec.endpoint_url,
                             args,
                             rt.spec.timeout_s,
+                            self.allow_private_backends and rt.spec.allow_private,
+                            _MAX_EXPERT_RESP_BYTES,
                         ),
                         timeout=rt.spec.timeout_s + 0.5,
                     )
             rt.record_success()
             if self.cache_ttl_s > 0 and isinstance(out, dict):
-                self.store.put_response_cache(
-                    cache_key=ckey,
-                    prompt_preview=f"omni:{expert_name}",
-                    effort="expert",
-                    kb_version=0,
-                    response_obj=out,
-                    ttl_s=self.cache_ttl_s,
+                await asyncio.to_thread(
+                    self.store.put_response_cache,
+                    ckey,
+                    f"omni:{expert_name}",
+                    "expert",
+                    0,
+                    out,
+                    self.cache_ttl_s,
                 )
             return ExpertInvocationResult(
                 expert=expert_name,
@@ -303,15 +364,18 @@ class OmniExpertCoordinator:
                 circuit_state=rt.circuit_state,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             rt.record_failure()
             rt.fallbacks += 1
-            self.store.log_audit(
+            await asyncio.to_thread(
+                self.store.log_audit,
                 "omni_expert_fallback",
                 {
                     "expert": expert_name,
                     "modality": rt.spec.modality,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                     "circuit_state": rt.circuit_state,
                 },
             )
@@ -325,6 +389,9 @@ class OmniExpertCoordinator:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 note=f"{type(exc).__name__}: {_FALLBACK_GUIDANCE.get(rt.spec.modality, 'Degrade to native conductor reasoning.')}",
             )
+        finally:
+            if is_probe:
+                rt._half_open_probe_active = False
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         """Expose active specialist experts as clean tool schemas for the ModelBank-MB1-Ultra conductor."""

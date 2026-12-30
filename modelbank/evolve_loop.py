@@ -178,13 +178,17 @@ class AdaptiveBanditRouter:
         latency_ms: float = 0.0,
     ) -> float:
         """Update persisted bandit arm with verified outcome score and latency penalty."""
-        latency_penalty = min(0.25, max(0.0, float(latency_ms) / 20000.0))
-        reward = round(float(outcome_score) - latency_penalty, 6)
+        score_f = float(outcome_score)
+        lat_f = float(latency_ms)
+        if not math.isfinite(score_f) or not math.isfinite(lat_f):
+            raise ValueError("outcome_score and latency_ms must be finite")
+        latency_penalty = min(0.25, max(0.0, lat_f / 20000.0))
+        reward = round(score_f - latency_penalty, 6)
         self.store.update_bandit_arm(
             context_bucket=context_bucket,
             arm_id=arm_id,
             reward=reward,
-            latency_ms=latency_ms,
+            latency_ms=lat_f,
         )
         return reward
 
@@ -376,12 +380,7 @@ class OfflineLoRAEvolver:
         self.store = store
 
     def _next_generation_name(self) -> str:
-        raw = self.store.get_meta("lora_generation_counter", "0")
-        try:
-            nxt = int(raw) + 1
-        except ValueError:
-            nxt = 1
-        self.store.set_meta("lora_generation_counter", str(nxt))
+        nxt = self.store.increment_meta_counter("lora_generation_counter")
         return f"gen-{nxt}"
 
     @staticmethod
@@ -543,8 +542,13 @@ class OfflineLoRAEvolver:
         regressions: Dict[str, float] = {}
         for suite, base_val in base_map.items():
             cand_val = cand_map.get(suite, float("-inf"))
-            if cand_val < base_val:
-                regressions[suite] = round(cand_val - base_val, 6)
+            if (
+                not math.isfinite(base_val)
+                or not math.isfinite(cand_val)
+                or cand_val < base_val
+            ):
+                diff = (cand_val - base_val) if (math.isfinite(cand_val) and math.isfinite(base_val)) else -1.0
+                regressions[suite] = round(diff, 6)
 
         if not regressions:
             active_root = self.config.adapters_dir / "active"

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/modelbank_engine_hero.png" alt="ModelBank — 4-Tier Self-Evolving Serving Engine & Studio" width="760" />
+  <img src="assets/modelbank_engine_hero.png" alt="ModelBank — 4-Tier Self-Evolving Serving Engine & Studio" width="720" />
 </p>
 
 <h1 align="center">ModelBank</h1>
@@ -7,30 +7,34 @@
 <p align="center">
   <strong>ModelBank Engine &amp; ModelBank Studio</strong><br/>
   Zero-Dependency, Crash-Proof, 4-Tier GPU + RAMDisk + CPU + NVMe Self-Evolving Serving Engine<br/>
-  Co-designed for <a href="https://huggingface.co/ModelBank/ModelBank-MB1-Ultra"><strong><code>ModelBank/ModelBank-MB1-Ultra</code></strong></a>, <strong>Strata v3</strong>, <strong>vLLM</strong>, and <strong>llama.cpp</strong>
+  Co-designed for <a href="https://huggingface.co/ModelBank"><strong><code>ModelBank/ModelBank-MB1-Ultra</code></strong></a>, <strong>Strata v3</strong>, <strong>vLLM</strong>, and <strong>llama.cpp</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.0-0A0A0A?style=flat-square" alt="v1.0.0" />
+  <img src="https://img.shields.io/badge/release-v1.0.1-0A0A0A?style=flat-square" alt="v1.0.1" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20(Commercial%20Free)-007552?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20external%20(pure%20stdlib)-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-18181B?style=flat-square" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/chaos%20tests-24%2F24%20passing-16A34A?style=flat-square" alt="24/24 Chaos Tests" />
+  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-32%2F32%20passing-16A34A?style=flat-square" alt="32/32 Chaos & Security Tests" />
 </p>
 
 <p align="center">
   <a href="https://modelbank.ai">Website</a> &middot;
-  <a href="https://huggingface.co/ModelBank/ModelBank-MB1-Ultra">ModelBank-MB1-Ultra (HF)</a> &middot;
+  <a href="https://huggingface.co/ModelBank">ModelBank on Hugging Face</a> &middot;
   <a href="https://github.com/modelbank-ai/modelbank">GitHub</a> &middot;
   <a href="https://x.com/MaxChinaMax">X (@MaxChinaMax)</a> &middot;
   <a href="mailto:modelbankai@gmail.com">modelbankai@gmail.com</a>
 </p>
 
+> **Release Status & Launch Window**
+> - **`ModelBank` Engine & Studio (`v1.0.1`)**: ✅ **LIVE NOW** (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
+> - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
+
 ---
 
 **ModelBank** combines **ModelBank Engine** (a pure Python 3.9–3.12 stdlib, zero-external-dependency serving engine) and **ModelBank Studio** (a built-in Swiss Monochrome + Live Emerald bilingual Control Plane & Chat Studio) into one drop-in binary in front of any standard `/v1/chat/completions` inference backend (**Strata v3**, **vLLM**, **llama.cpp**, or custom endpoints):
 
-- **3B-Active Multi-Expert Collaboration + Realtime Knowledge & Aesthetic Self-Correction (`MultiExpertCollaborator`)**: Transforms a fast 3B-active MoE core into a test-time multi-expert team targeting **Terminal-Bench, SWE-bench Pro, OSWorld, BrowseComp, GPQA Diamond, ARC-AGI, AIME, and MMLU** — combining K=2 parallel consensus drafting (`ThreadPoolExecutor`), deterministic AST/JSON/HTML/SVG/GLSL + aesthetic rubric validators, live `WebGuard` citation grounding, an independent Critic/Verifier Expert, and zero-waste conditional self-correction.
+- **3B-Active Multi-Expert Collaboration + Realtime Knowledge & Aesthetic Self-Correction (`MultiExpertCollaborator`)**: Transforms a fast 3B-active MoE core into a test-time multi-expert team targeting **Terminal-Bench, SWE-bench Pro, OSWorld, BrowseComp, GPQA Diamond, ARC-AGI, AIME, and MMLU** — combining K=2 parallel consensus drafting (`asyncio.gather`), deterministic AST/JSON/HTML/SVG/GLSL + aesthetic rubric validators, live `WebGuard` citation grounding, an independent Critic/Verifier Expert, and zero-waste conditional self-correction.
 - **4-Tier GPU + RAMDisk + CPU + NVMe Memory Fabric**: Tier-0 `tmpfs` (`/dev/shm`) & bounded in-RAM LRU hot cache (`< 0.05 ms` hits, cutting NVMe TBW write wear by `>90%`), Tier-1 GPU VRAM & Prefix KV routing, Tier-2 CPU Single-Flight request coalescing, and Tier-3 durable **NVMe SQLite WAL + FTS5** persistence.
 - **Hot-Plug Multi-Backend Scaling (`HotPlugBackendPool`)**: Live `POST /v1/modelbank/backends` scale-out and `DELETE /v1/modelbank/backends/<node_id>` graceful drain with **zero dropped requests**, weighted least-inflight routing, and independent per-node circuit breakers.
 - **100-Concurrency Single-Flight Coalescing**: 100 identical simultaneous requests collapse into **1** backend inference call and **1** atomic cache write.
@@ -46,12 +50,16 @@
 ## Flagship Co-Designed Model: `ModelBank-MB1-Ultra`
 
 <p align="center">
-  <a href="https://huggingface.co/ModelBank/ModelBank-MB1-Ultra">
-    <img src="assets/modelbank_mb1_ultra_logo.png" alt="ModelBank-MB1-Ultra — Flagship 35B-A3B MoE Model" width="460" />
+  <a href="https://huggingface.co/ModelBank">
+    <img src="assets/modelbank_mb1_ultra_logo.png" alt="ModelBank-MB1-Ultra — Flagship 35B-A3B MoE Model" width="640" />
   </a>
 </p>
 
-**ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank/ModelBank-MB1-Ultra)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
+**ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
+
+> **Release Status & Launch Window**
+> - **`ModelBank` Engine & Studio (`v1.0.1`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
+> - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ---
 
@@ -63,7 +71,7 @@ Why deploy monolithic dense models when a fast **3B-active MoE core** (`ModelBan
   - `terminal_swe` (*Terminal-Bench / SWE-bench Pro*) — Planner/Builder + Python `ast.parse` / JSON / stub detectors + independent SWE Verifier Critic.
   - `osworld_gui` (*OSWorld*) — Deterministic GUI workflow planner + action safety & recovery Critic.
   - `browsecomp_research` (*BrowseComp*) — Live `WebGuard` PII-redacted, anti-poisoned citation grounding + Fact-Check Critic.
-  - `science_math_arc` (*GPQA Diamond / ARC-AGI / AIME / MMLU*) — Concurrent **K=2 parallel diverse expert candidates** via `ThreadPoolExecutor` + answer consensus reconciliation + Proof Critic.
+  - `science_math_arc` (*GPQA Diamond / ARC-AGI / AIME / MMLU*) — Concurrent **K=2 parallel diverse expert candidates** via native `asyncio.gather` + answer consensus reconciliation + Proof Critic.
   - `visual_aesthetic_3d` (*WebGL2 / GLSL / Three.js / SVG / UI / Animation*) — Structural HTML/SVG/GLSL verification + `VisualCritiqueHelper` aesthetic rubric Critic.
   - `general` — Instant single-pass fast path in `auto` mode so trivial greetings incur zero extra latency.
 - **Zero-Waste Conditional Self-Correction**: Clean drafts that pass deterministic validators and Critic verification return immediately; Stage 3 synthesis fires only when a defect or parallel disagreement is caught.
@@ -182,14 +190,15 @@ modelbank serve \
 ### Docker Deployment (NVMe Volume + `/dev/shm` RAMDisk)
 
 ```bash
-docker build -t modelbank:1.0.0 .
+docker build -t modelbank:1.0.1 .
 docker run -d --name modelbank \
   -p 8088:8088 \
   --shm-size=1g \
   -v $(pwd)/modelbank_data:/data \
   -e MODELBANK_BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELBANK_MODEL=ModelBank/ModelBank-MB1-Ultra \
-  modelbank:1.0.0
+  -e MODELBANK_ADMIN_API_KEY=change-me-in-production \
+  modelbank:1.0.1
 ```
 
 ---
@@ -271,13 +280,13 @@ modelbank capsule-import \
 
 ---
 
-## Verification & Chaos Test Suite (24/24)
+## Verification, Security & Chaos Test Suite (32/32)
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Verifies all 24 production guarantees end-to-end:
+Verifies all 32 production guarantees end-to-end:
 1. **100-Concurrency Stampede & Single-Flight Coalescing** (`1` backend call for `100` concurrent requests + Tier-0 RAM & Tier-3 NVMe hits)
 2. **SQLite WAL Persistence Across Restarts, LRU Byte-Cap Eviction & Non-FTS5 EN/ZH Fallback**
 3. **3-Layer Anti-Poisoning, Outbound PII/Secret Redaction & Cross-Source Contradiction Detection**
@@ -297,11 +306,19 @@ Verifies all 24 production guarantees end-to-end:
 17. **Tier-0 RAMDisk (`tmpfs` + In-RAM) Hot Cache, Automatic RAM-Pressure Shrink, Durable NVMe Survival & ModelBank Studio UI**
 18. **Multi-Expert Task Profile Classification (`terminal_swe`, `osworld_gui`, `browsecomp_research`, `science_math_arc`, `visual_aesthetic_3d`, `general`)**
 19. **Deterministic AST Code & Visual/SVG/GLSL Aesthetic Self-Correction (Stage 3 Refinement Pass + Zero Content Pollution)**
-20. **Parallel K=2 `ThreadPoolExecutor` Multi-Path Consensus Reconciliation on Science/Math/ARC-AGI Disagreements**
+20. **Parallel K=2 Native `asyncio.gather` Multi-Path Consensus Reconciliation on Science/Math/ARC-AGI Disagreements**
 21. **BrowseComp Live `WebGuard` Citation Grounding + `GET /v1/modelbank/collaborator` Telemetry Surface**
 22. **Single-Pass Fast Bypass on Greetings (`auto` / `off`) & Graceful Critic Failure Fallback (Zero HTTP 500s)**
 23. **Standard Multimodal Generation APIs (`POST /v1/images/generations` & `POST /v1/videos/generations`) via `OmniExpertRouter` + Caching & Fallback**
 24. **Agent `<tool_call>` XML-to-JSON Normalization & Computer-Use Guard (GUI Coordinate Clamping + Destructive Shell Flagging)**
+25. **Admin Auth (`hmac.compare_digest`), Non-Wildcard CORS & SSRF Protection (Metadata/Link-Local/IPv4-Mapped IPv6/Redirect Blocking)**
+26. **HTTP/1.1 Smuggling, Chunked DoS, CRLF Injection, Header Limits (`431`) & IPv6 Host Bracketing**
+27. **Single-Flight `BaseException` / `CancelledError` Safety & Backend Pool In-Flight Slot Leak Prevention**
+28. **Safe Streaming Knowledge Capsule Import (Tar Traversal/Symlink/Duplicate/Trigger Rejection, Size Caps, Backup/Rollback & `active_lora_path` Clearing)**
+29. **Response Cache Isolation (`tools`, `tool_choice`, `response_format`, `screen_size`, `max_tokens` & Tool Message Fields)**
+30. **RAMDisk `0o700`/`0o600` Hygiene, Symlink Rejection, Leftover `.tmp` Cleanup, SQLite WAL Rollback & Batched `mark_rpo_pairs_consumed`**
+31. **Async Native `MultiExpertCollaborator` (Surviving Parallel Candidates, Stage 3 Never Overwrites Passing Draft, Fenced Critic JSON `raw_decode`)**
+32. **Hardened `tool_guard` (Fenced Code Skip, Schema-Typed Strings, `NaN`/Inf Rejection, `[0, w-1]`/`[0, h-1]` Clamp, Expanded Destructive Rules, `block_destructive`), `NaN`-Safe LoRA Canary Gate, SSE `delta.tool_calls` & Safe JS Escaping**
 
 ---
 

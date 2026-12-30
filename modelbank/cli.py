@@ -122,7 +122,7 @@ def run_doctor(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modelbank",
-        description="ModelBank Engine v1.0.0 — Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine",
+        description="ModelBank Engine v1.0.1 — Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine",
     )
     sub = parser.add_subparsers(dest="command")
 

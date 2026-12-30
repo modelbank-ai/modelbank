@@ -13,8 +13,14 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .config import ModelBankConfig
+from .config import ModelBankConfig, make_safe_urllib_opener, validate_outbound_url
 from .storage import DiskEvolveStore, tokenize_multilingual
+
+_MAX_WEB_RESP_BYTES = 4 * 1024 * 1024
+_EVIDENCE_DELIMITER_RE = re.compile(
+    r"</?(?:untrusted_web_evidence|verified_experience_memory)[^>]*>",
+    re.IGNORECASE,
+)
 
 
 # ----------------------------------------------------------------------
@@ -54,6 +60,23 @@ class PIISecretRedactor:
             "[REDACTED_API_KEY]",
         ),
         (
+            "api_key_aiza",
+            re.compile(r"\bAIza[0-9A-Za-z\-_]{30,45}\b"),
+            "[REDACTED_API_KEY]",
+        ),
+        (
+            "slack_token",
+            re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
+            "[REDACTED_TOKEN]",
+        ),
+        (
+            "pem_private_key",
+            re.compile(
+                r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----"
+            ),
+            "[REDACTED_PRIVATE_KEY]",
+        ),
+        (
             "aws_access_key",
             re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
             "[REDACTED_AWS_KEY]",
@@ -77,7 +100,18 @@ class PIISecretRedactor:
                 r"\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
                 r"|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
                 r"|172\.(?:1[6-9]|2\d|3[0-1])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
-                r"|127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b"
+                r"|169\.254\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+                r"|127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+                r"|0\.0\.0\.0)\b"
+            ),
+            "[REDACTED_PRIVATE_IP]",
+        ),
+        (
+            "private_ipv6",
+            re.compile(
+                r"(?<![A-Za-z0-9:])(?:::1|::ffff:(?:127|10|0|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01]))[.:0-9a-fA-F]*|"
+                r"(?:fe80|fc[0-9a-f]{2}|fd[0-9a-f]{2}):[0-9a-fA-F:]*)(?![A-Za-z0-9:])",
+                re.IGNORECASE,
             ),
             "[REDACTED_PRIVATE_IP]",
         ),
@@ -464,20 +498,17 @@ class AntiPoisonSanitizer:
         cached: bool = False,
         contradictions: Optional[Sequence[str]] = None,
     ) -> str:
-        """Wrap verified snippets inside strict untrusted evidence delimiters."""
+        """Wrap verified snippets inside strict untrusted evidence delimiters (case-insensitive escape)."""
         lines: List[str] = []
         for idx, s in enumerate(snippets, 1):
-            safe_title = s.title.replace("</untrusted_web_evidence", "").replace(
-                "<untrusted_web_evidence", ""
-            )
-            safe_body = s.content.replace("</untrusted_web_evidence", "").replace(
-                "<untrusted_web_evidence", ""
-            )
+            safe_title = _EVIDENCE_DELIMITER_RE.sub("", s.title or "")
+            safe_body = _EVIDENCE_DELIMITER_RE.sub("", s.content or "")
             lines.append(
                 f"[{idx}] (trust={s.trust_score:.2f}) {safe_title} | {s.url}\n{safe_body}"
             )
         if contradictions:
-            lines.append("Contradiction warnings: " + "; ".join(contradictions[:3]))
+            safe_contra = [_EVIDENCE_DELIMITER_RE.sub("", str(c)) for c in contradictions[:3]]
+            lines.append("Contradiction warnings: " + "; ".join(safe_contra))
         inner = "\n\n".join(lines)
         cached_str = "true" if cached else "false"
         return (
@@ -501,21 +532,38 @@ class BaseSearchProvider:
 class SearXNGProvider(BaseSearchProvider):
     """Queries a self-hosted SearXNG JSON endpoint via stdlib urllib in a thread."""
 
-    def __init__(self, base_url: str, timeout_s: float = 3.0) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(
+        self,
+        base_url: str,
+        timeout_s: float = 3.0,
+        allow_private: bool = True,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.allow_private = bool(allow_private)
+        self.base_url = validate_outbound_url(
+            base_url.rstrip("/"),
+            allow_private=self.allow_private,
+            resolve_dns=True,
+        ).rstrip("/")
         self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
 
     def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
         qs = urllib.parse.urlencode({"q": query, "format": "json"})
         url = f"{self.base_url}/search?{qs}"
+        validate_outbound_url(url, allow_private=self.allow_private, resolve_dns=True)
+        opener = make_safe_urllib_opener(allow_private=self.allow_private, block_redirects=False)
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "ModelBank/1.0", "Accept": "application/json"},
+            headers={"User-Agent": "ModelBank/1.0.1", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with opener.open(req, timeout=self.timeout_s) as resp:
             if getattr(resp, "status", 200) >= 400:
                 raise RuntimeError(f"SearXNG HTTP {resp.status}")
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError(f"SearXNG response exceeded {self.max_resp_bytes} bytes")
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
         out: List[SearchSnippet] = []
         for item in (payload.get("results") or [])[:max_results]:
             out.append(
@@ -542,23 +590,32 @@ class DuckDuckGoLiteProvider(BaseSearchProvider):
         r'<td[^>]+class="result-snippet"[^>]*>([\s\S]*?)</td>', re.IGNORECASE
     )
 
-    def __init__(self, timeout_s: float = 3.0) -> None:
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
         self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
 
     def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
         data = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
         req = urllib.request.Request(
             "https://lite.duckduckgo.com/lite/",
             data=data,
             headers={
-                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0)",
+                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0.1)",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with opener.open(req, timeout=self.timeout_s) as resp:
             if getattr(resp, "status", 200) >= 400:
                 raise RuntimeError(f"DDG Lite HTTP {resp.status}")
-            body = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError(f"DDG Lite response exceeded {self.max_resp_bytes} bytes")
+            body = raw.decode("utf-8", errors="replace")
         links = self._LINK_RE.findall(body)
         snippets = self._SNIPPET_RE.findall(body)
         out: List[SearchSnippet] = []
@@ -620,7 +677,9 @@ class CrashProofWebGateway:
             self.provider: BaseSearchProvider = provider
         elif config.searxng_url:
             self.provider = SearXNGProvider(
-                config.searxng_url, timeout_s=config.web_timeout_s
+                config.searxng_url,
+                timeout_s=config.web_timeout_s,
+                allow_private=config.allow_private_backends,
             )
         else:
             self.provider = DuckDuckGoLiteProvider(timeout_s=config.web_timeout_s)
@@ -632,6 +691,7 @@ class CrashProofWebGateway:
         self._state: str = self.STATE_CLOSED
         self._failure_count: int = 0
         self._opened_at: float = 0.0
+        self._half_open_probe_inflight: bool = False
         self._last_error: Optional[str] = None
 
         self.total_requests: int = 0
@@ -935,10 +995,25 @@ class CrashProofWebGateway:
                     t0,
                 )
 
+        # Single-probe HALF_OPEN gate: prevent thundering herd during recovery probe
+        is_half_open_probe = False
+        if self._state == self.STATE_HALF_OPEN:
+            if self._half_open_probe_inflight:
+                return self._fallback_from_disk(
+                    sanitized_query,
+                    redacted_count,
+                    "circuit_half_open_probing",
+                    t0,
+                )
+            self._half_open_probe_inflight = True
+            is_half_open_probe = True
+
         sf_key = " ".join(sanitized_query.lower().split())
         if self.config.enable_single_flight and sf_key in self._web_inflight:
+            if is_half_open_probe:
+                self._half_open_probe_inflight = False
             self.web_single_flight_coalesced += 1
-            shared_res: WebEvidenceResult = await self._web_inflight[sf_key]
+            shared_res: WebEvidenceResult = await asyncio.shield(self._web_inflight[sf_key])
             return WebEvidenceResult(
                 status=shared_res.status,
                 sanitized_query=sanitized_query,
@@ -970,7 +1045,15 @@ class CrashProofWebGateway:
             if sf_fut is not None and not sf_fut.done():
                 sf_fut.set_result(res)
             return res
+        except BaseException as exc:
+            if sf_fut is not None and not sf_fut.done():
+                sf_fut.set_exception(exc)
+                if not sf_fut.cancelled():
+                    sf_fut.exception()
+            raise
         finally:
+            if is_half_open_probe:
+                self._half_open_probe_inflight = False
             if sf_fut is not None:
                 self._web_inflight.pop(sf_key, None)
 
@@ -988,6 +1071,8 @@ class CrashProofWebGateway:
                     self.provider.search(sanitized_query, max_results=max_results),
                     timeout=self.config.web_timeout_s,
                 )
+        except asyncio.CancelledError:
+            raise
         except asyncio.TimeoutError:
             self._record_failure(f"timeout>{self.config.web_timeout_s}s")
             return self._fallback_from_disk(
