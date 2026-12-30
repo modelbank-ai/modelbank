@@ -1,0 +1,106 @@
+"""ModelBank Engine & ModelBank Studio: Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine by ModelBank AI."""
+
+from __future__ import annotations
+
+from .backend_pool import BackendNode, HotPlugBackendPool
+from .collaborator import (
+    VALID_TASK_PROFILES,
+    CollaborationReport,
+    MultiExpertCollaborator,
+    VerifierCheck,
+    classify_task_profile,
+    run_deterministic_validators,
+)
+from .config import (
+    VALID_BACKEND_TYPES,
+    VALID_COLLABORATION_MODES,
+    VALID_NOTIFICATION_MODES,
+    EvolveConfig,
+    ModelBankConfig,
+)
+from .evolve_loop import (
+    AdaptiveBanditRouter,
+    BanditArm,
+    EvolutionResult,
+    ExperienceDistiller,
+    OfflineLoRAEvolver,
+    SpeculativePrefetcher,
+    VisualCritiqueHelper,
+)
+from .omni_experts import (
+    ExpertInvocationResult,
+    ExpertSpec,
+    OmniExpertCoordinator,
+    OmniExpertRouter,
+)
+from .ram_cache import RamDiskHotCache, probe_ramdisk_availability
+from .storage import DiskEvolveStore
+from .tool_guard import (
+    GUI_ACTION_NAMES,
+    normalize_and_guard_tool_calls,
+    parse_xml_tool_calls,
+)
+from .web_guard import (
+    AntiPoisonSanitizer,
+    BaseSearchProvider,
+    CrashProofWebGateway,
+    DuckDuckGoLiteProvider,
+    PIISecretRedactor,
+    SearchSnippet,
+    SearXNGProvider,
+    WebEvidenceResult,
+)
+
+__version__ = "1.0.0"
+
+__all__ = [
+    "__version__",
+    "VALID_NOTIFICATION_MODES",
+    "VALID_BACKEND_TYPES",
+    "VALID_COLLABORATION_MODES",
+    "VALID_TASK_PROFILES",
+    "ModelBankConfig",
+    "EvolveConfig",
+    "VerifierCheck",
+    "CollaborationReport",
+    "MultiExpertCollaborator",
+    "classify_task_profile",
+    "run_deterministic_validators",
+    "BackendNode",
+    "HotPlugBackendPool",
+    "RamDiskHotCache",
+    "probe_ramdisk_availability",
+    "DiskEvolveStore",
+    "PIISecretRedactor",
+    "AntiPoisonSanitizer",
+    "SearchSnippet",
+    "WebEvidenceResult",
+    "BaseSearchProvider",
+    "SearXNGProvider",
+    "DuckDuckGoLiteProvider",
+    "CrashProofWebGateway",
+    "BanditArm",
+    "AdaptiveBanditRouter",
+    "ExperienceDistiller",
+    "EvolutionResult",
+    "OfflineLoRAEvolver",
+    "SpeculativePrefetcher",
+    "VisualCritiqueHelper",
+    "ExpertSpec",
+    "ExpertInvocationResult",
+    "OmniExpertCoordinator",
+    "OmniExpertRouter",
+    "GUI_ACTION_NAMES",
+    "parse_xml_tool_calls",
+    "normalize_and_guard_tool_calls",
+    "ModelBankServer",
+    "run_server",
+]
+
+
+def __getattr__(name: str):
+    if name in ("ModelBankServer", "run_server"):
+        from . import server as _server
+
+        return getattr(_server, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

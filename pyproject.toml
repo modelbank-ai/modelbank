@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modelbank"
+version = "1.0.0"
+description = "ModelBank Engine & ModelBank Studio — Zero-dependency, crash-proof, 4-tier RAMDisk+NVMe self-evolving LLM serving engine with hot-plug multi-backend scaling, Knowledge Capsules, and 256+N Omni-Experts."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.9"
+authors = [
+  {name = "ModelBank AI", email = "modelbankai@gmail.com"}
+]
+keywords = [
+  "llm",
+  "serving",
+  "moe",
+  "strata",
+  "vllm",
+  "llama-cpp",
+  "self-evolving",
+  "sqlite-wal",
+  "ramdisk",
+  "zero-dependency",
+  "modelbank",
+  "mb1-ultra",
+  "omni-experts"
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Distributed Computing"
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://modelbank.ai"
+Repository = "https://github.com/modelbank-ai/modelbank"
+Issues = "https://github.com/modelbank-ai/modelbank/issues"
+Changelog = "https://github.com/modelbank-ai/modelbank/blob/main/CHANGELOG.md"
+HuggingFace = "https://huggingface.co/ModelBank"
+X = "https://x.com/MaxChinaMax"
+
+[project.scripts]
+modelbank = "modelbank.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["modelbank*"]

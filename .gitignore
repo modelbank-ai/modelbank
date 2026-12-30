@@ -1,0 +1,29 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Local virtual environments
+.venv/
+venv/
+env/
+
+# Runtime data & SQLite WAL artifacts
+modelbank_data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.tar.gz
+
+# Editor & OS metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
