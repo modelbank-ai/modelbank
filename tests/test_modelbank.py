@@ -5520,15 +5520,23 @@ class TestModelBankEngine(unittest.TestCase):
         from modelbank.runtime_manager import ManagedRuntimeManager
 
         # 1) Linux /sys/class/drm must ignore card0-DP-1 / card0-HDMI-A-1 connector symlinks
+        import os as _os
         drm_dir = self.tmp_path / "fake_drm"
-        pci_dev = self.tmp_path / "fake_pci" / "0000:03:00.0"
+        pci_name = "pci_0000_03_00_0" if _os.name == "nt" else "0000:03:00.0"
+        pci_dev = self.tmp_path / "fake_pci" / pci_name
         pci_dev.mkdir(parents=True)
         (pci_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
         (pci_dev / "mem_info_vram_total").write_text(str(12 * 1024 ** 3), encoding="utf-8")
         for name in ("card0", "card0-DP-1", "card0-HDMI-A-1"):
             cdir = drm_dir / name
             cdir.mkdir(parents=True)
-            (cdir / "device").symlink_to(pci_dev)
+            try:
+                (cdir / "device").symlink_to(pci_dev)
+            except OSError:
+                dev_copy = cdir / "device"
+                dev_copy.mkdir(parents=True, exist_ok=True)
+                (dev_copy / "vendor").write_text("0x1002\n", encoding="utf-8")
+                (dev_copy / "mem_info_vram_total").write_text(str(12 * 1024 ** 3), encoding="utf-8")
         amd_linux = _probe_linux_amd_sysfs(drm_dir, "AMD Ryzen 7 7800X3D", 32.0, has_rocm=False)
         self.assertEqual(len(amd_linux), 1)
         self.assertAlmostEqual(amd_linux[0].vram_gb, 12.0, places=1)
@@ -5593,10 +5601,18 @@ class TestModelBankEngine(unittest.TestCase):
         dummy_mmproj = self.tmp_path / "mmproj.gguf"
         dummy_mmproj.write_bytes(b"GGUF")
 
-        # Tiny stub binary that sleeps cleanly until SIGTERM
-        stub_bin = self.tmp_path / "fake_llama_server.py"
-        stub_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
-        stub_bin.chmod(0o755)
+        # Tiny stub binary that sleeps cleanly until terminated (cross-platform POSIX + Windows .cmd)
+        import os as _os
+        if _os.name == "nt":
+            stub_bin = self.tmp_path / "fake_llama_server.cmd"
+            stub_bin.write_text(
+                f'@echo off\r\n"{sys.executable}" -c "import time; time.sleep(30)"\r\n',
+                encoding="utf-8",
+            )
+        else:
+            stub_bin = self.tmp_path / "fake_llama_server.py"
+            stub_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+            stub_bin.chmod(0o755)
 
         fake_prof = detect_hardware(
             override_os="Linux",
@@ -5687,9 +5703,16 @@ class TestModelBankEngine(unittest.TestCase):
         bad_file.write_text("do not open", encoding="utf-8")
         good_gguf = self.tmp_path / "ok.gguf"
         good_gguf.write_bytes(b"GGUF")
-        stub_bin = self.tmp_path / "stub_rt.py"
-        stub_bin.write_text("#!/usr/bin/env python3\nimport time\nprint('token hf_secret1234567890', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
-        stub_bin.chmod(0o755)
+        if os.name == "nt":
+            stub_bin = self.tmp_path / "stub_rt.cmd"
+            stub_bin.write_text(
+                f'@echo off\r\n"{sys.executable}" -c "import time; print(\'token hf_secret1234567890\', flush=True); time.sleep(30)"\r\n',
+                encoding="utf-8",
+            )
+        else:
+            stub_bin = self.tmp_path / "stub_rt.py"
+            stub_bin.write_text("#!/usr/bin/env python3\nimport time\nprint('token hf_secret1234567890', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
+            stub_bin.chmod(0o755)
         fake_prof = detect_hardware(
             override_os="Linux",
             override_arch="x86_64",
@@ -5786,9 +5809,13 @@ class TestModelBankEngine(unittest.TestCase):
                     await http_request_json(h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr)
 
                     # Failed strata launch (exit 1) must NOT wedge subsequent start()
-                    fail_strata = self.tmp_path / "fail_strata.sh"
-                    fail_strata.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-                    fail_strata.chmod(0o755)
+                    if os.name == "nt":
+                        fail_strata = self.tmp_path / "fail_strata.cmd"
+                        fail_strata.write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+                    else:
+                        fail_strata = self.tmp_path / "fail_strata.sh"
+                        fail_strata.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                        fail_strata.chmod(0o755)
                     prof_fail_strata = detect_hardware(
                         override_os="Linux",
                         override_arch="x86_64",
