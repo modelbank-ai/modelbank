@@ -6,8 +6,18 @@ __pycache__/
 .eggs/
 dist/
 build/
+*.spec
 .pytest_cache/
 .mypy_cache/
+
+# Release build outputs (never commit binaries)
+*.dmg
+*.exe
+*.deb
+*.whl
+*.zip
+release-assets/
+downloaded-assets/
 
 # Local virtual environments
 .venv/

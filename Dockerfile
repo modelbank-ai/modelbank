@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="ModelBank" \
-      org.opencontainers.image.version="1.0.1" \
+      org.opencontainers.image.version="1.0.2" \
       org.opencontainers.image.description="ModelBank Engine & ModelBank Studio — Zero-dependency, crash-proof, 4-tier self-evolving LLM serving engine by ModelBank AI" \
       org.opencontainers.image.url="https://modelbank.ai" \
       org.opencontainers.image.source="https://github.com/modelbank-ai/modelbank" \

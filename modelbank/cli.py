@@ -18,6 +18,14 @@ from .config import (
     VALID_NOTIFICATION_MODES,
     ModelBankConfig,
 )
+from .desktop import (
+    DEFAULT_DESKTOP_HOST,
+    DEFAULT_DESKTOP_MAX_PORT,
+    DEFAULT_DESKTOP_PORT,
+    DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH,
+    launch_desktop,
+)
 from .ram_cache import probe_ramdisk_availability
 from .server import __version__, run_server
 from .storage import DiskEvolveStore
@@ -122,7 +130,7 @@ def run_doctor(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modelbank",
-        description="ModelBank Engine v1.0.1 — Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine",
+        description="ModelBank Engine v1.0.2 — Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -203,6 +211,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional new base model fingerprint (safely resets mismatched LoRA while keeping 100%% of knowledge)",
     )
 
+    # modelbank desktop
+    p_desk = sub.add_parser(
+        "desktop",
+        help="Launch ModelBank Studio in a standalone cross-platform desktop window",
+    )
+    p_desk.add_argument("--config", default="", help="Optional JSON config file path")
+    p_desk.add_argument("--host", default=DEFAULT_DESKTOP_HOST, help="Bind host (default: 127.0.0.1)")
+    p_desk.add_argument("--port", type=int, default=DEFAULT_DESKTOP_PORT, help="Preferred port (default: 8088)")
+    p_desk.add_argument("--max-port", type=int, default=DEFAULT_DESKTOP_MAX_PORT, help="Max fallback port (default: 8120)")
+    p_desk.add_argument("--backend", "--backend-url", dest="backend", default=None, help="Initial inference backend URL")
+    p_desk.add_argument("--backend-type", choices=VALID_BACKEND_TYPES, default=None, help="Initial backend engine type")
+    p_desk.add_argument("--backend-model", default=None, help="Default model identifier")
+    p_desk.add_argument("--data-dir", default=None, help="Persistent data directory (default: ~/.modelbank/data)")
+    p_desk.add_argument("--ramdisk-dir", default=None, help="Optional Tier-0 RAMDisk path")
+    p_desk.add_argument("--max-ram-cache-mb", type=float, default=None, help="Tier-0 cache cap in MB")
+    p_desk.add_argument("--mode", choices=VALID_NOTIFICATION_MODES, default=None, help="Notification/network mode")
+    p_desk.add_argument("--collaboration-mode", choices=VALID_COLLABORATION_MODES, default=None, help="Collaboration mode")
+    p_desk.add_argument("--no-browser", action="store_true", help="Start server without opening Studio window")
+    p_desk.add_argument("--width", type=int, default=DEFAULT_WINDOW_WIDTH, help="Desktop window width (default: 1440)")
+    p_desk.add_argument("--height", type=int, default=DEFAULT_WINDOW_HEIGHT, help="Desktop window height (default: 900)")
+
     # modelbank doctor
     p_doc = sub.add_parser(
         "doctor",
@@ -226,6 +255,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "version":
         print(f"ModelBank Engine v{__version__}")
         return 0
+
+    if args.command == "desktop":
+        return launch_desktop(
+            host=args.host,
+            port=args.port,
+            max_port=args.max_port,
+            open_browser=not args.no_browser,
+            data_dir=args.data_dir,
+            ramdisk_dir=args.ramdisk_dir,
+            max_ram_cache_mb=args.max_ram_cache_mb,
+            backend_url=args.backend,
+            backend_type=args.backend_type,
+            backend_model=args.backend_model,
+            notification_mode=args.mode,
+            collaboration_mode=args.collaboration_mode,
+            config_path=args.config,
+            width=args.width,
+            height=args.height,
+        )
 
     if args.command == "doctor":
         return run_doctor(

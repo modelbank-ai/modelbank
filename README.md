@@ -11,11 +11,15 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.1-0A0A0A?style=flat-square" alt="v1.0.1" />
+  <img src="assets/icons/modelbank_app_icon.png" alt="ModelBank App Icon" width="64" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/release-v1.0.2-0A0A0A?style=flat-square" alt="v1.0.2" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20(Commercial%20Free)-007552?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20external%20(pure%20stdlib)-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-18181B?style=flat-square" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-32%2F32%20passing-16A34A?style=flat-square" alt="32/32 Chaos & Security Tests" />
+  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-35%2F35%20passing-16A34A?style=flat-square" alt="35/35 Chaos & Security Tests" />
 </p>
 
 <p align="center">
@@ -27,8 +31,37 @@
 </p>
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.1`)**: ✅ **LIVE NOW** (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
+> - **`ModelBank` Engine & Studio (`v1.0.2`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
+
+## Download ModelBank App (macOS · Windows · Linux · Python)
+
+Standalone binaries bundle Python and require **zero external dependencies**. Download the latest release from **[GitHub Releases](https://github.com/modelbank-ai/modelbank/releases/latest)** (verified with `SHA256SUMS.txt`):
+
+| Platform | Package | Architecture | Download / Install |
+| :--- | :--- | :--- | :--- |
+| **macOS** | `.dmg` Installer / `.zip` (`ModelBank.app`) | Apple Silicon (`arm64`) | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
+| **Windows** | Standalone `.exe` / `.zip` (GUI + CLI) | `x64` | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
+| **Linux** | `.deb` (Debian/Ubuntu) / `.tar.gz` | `x64` (`amd64`) | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
+| **Python (Any OS)** | Universal `.whl` / `.tar.gz` | Python 3.9–3.12 | [Latest Release](https://github.com/modelbank-ai/modelbank/releases/latest) |
+
+**One-Line Install:**
+
+```bash
+# macOS & Linux
+curl -fsSL https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/install.ps1 | iex
+```
+
+```bash
+# Python universal wheel (zero third-party dependencies)
+pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.0.2-py3-none-any.whl
+modelbank desktop
+```
 
 ---
 
@@ -58,7 +91,7 @@
 **ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.0.1`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
+> - **`ModelBank` Engine & Studio (`v1.0.2`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ---
@@ -190,7 +223,7 @@ modelbank serve \
 ### Docker Deployment (NVMe Volume + `/dev/shm` RAMDisk)
 
 ```bash
-docker build -t modelbank:1.0.1 .
+docker build -t modelbank:1.0.2 .
 docker run -d --name modelbank \
   -p 8088:8088 \
   --shm-size=1g \
@@ -198,7 +231,7 @@ docker run -d --name modelbank \
   -e MODELBANK_BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELBANK_MODEL=ModelBank/ModelBank-MB1-Ultra \
   -e MODELBANK_ADMIN_API_KEY=change-me-in-production \
-  modelbank:1.0.1
+  modelbank:1.0.2
 ```
 
 ---

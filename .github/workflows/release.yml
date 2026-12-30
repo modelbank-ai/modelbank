@@ -1,0 +1,364 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  resolve-tag:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Determine tag and version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if [ -z "${TAG}" ]; then
+            echo "ERROR: Could not resolve release tag." >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved TAG=${TAG} VER=${VER}"
+
+  build-macos:
+    name: Build macOS (arm64 .app / .dmg / .zip)
+    needs: resolve-tag
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Build standalone ModelBank.app
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          pyinstaller \
+            --noconfirm \
+            --clean \
+            --windowed \
+            --onedir \
+            --name ModelBank \
+            --icon assets/icons/ModelBank.icns \
+            --osx-bundle-identifier ai.modelbank.studio \
+            --add-data "assets/modelbank_theme.css:assets" \
+            scripts/desktop_entry.py
+
+          # Smoke test bundled binary CLI mode
+          ./dist/ModelBank.app/Contents/MacOS/ModelBank version
+          ./dist/ModelBank.app/Contents/MacOS/ModelBank doctor
+
+          # Stamp CFBundleShortVersionString and CFBundleVersion in Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VER}" dist/ModelBank.app/Contents/Info.plist || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${VER}" dist/ModelBank.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VER}" dist/ModelBank.app/Contents/Info.plist || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${VER}" dist/ModelBank.app/Contents/Info.plist
+
+          # Re-apply ad-hoc signature after modifying Info.plist
+          codesign --force --deep --sign - dist/ModelBank.app
+
+          mkdir -p release-assets
+          python3 scripts/build_macos_dmg.py \
+            --app-dir dist/ModelBank.app \
+            --version "${VER}" \
+            --out-dir release-assets \
+            --dmg-name "ModelBank-${TAG}-macos-arm64.dmg" \
+            --verify
+
+          ditto -c -k --sequesterRsrc --keepParent dist/ModelBank.app "release-assets/ModelBank-${TAG}-macos-arm64.zip"
+          ls -lh release-assets
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64 .exe / .zip)
+    needs: resolve-tag
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Build standalone ModelBank.exe and modelbank-cli.exe
+        shell: pwsh
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --noconsole `
+            --onefile `
+            --name ModelBank `
+            --icon assets/icons/ModelBank.ico `
+            --add-data "assets/modelbank_theme.css;assets" `
+            scripts/desktop_entry.py
+
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --console `
+            --onefile `
+            --name modelbank-cli `
+            --icon assets/icons/ModelBank.ico `
+            --add-data "assets/modelbank_theme.css;assets" `
+            scripts/cli_entry.py
+
+          .\dist\modelbank-cli.exe version
+          .\dist\modelbank-cli.exe doctor
+
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          $StandaloneExe = "release-assets\ModelBank-$env:TAG-windows-x64.exe"
+          Copy-Item "dist\ModelBank.exe" $StandaloneExe -Force
+
+          $StageDir = "win-stage"
+          if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+          Copy-Item "dist\ModelBank.exe" "$StageDir\ModelBank.exe" -Force
+          Copy-Item "dist\modelbank-cli.exe" "$StageDir\modelbank-cli.exe" -Force
+          Copy-Item "LICENSE" "$StageDir\LICENSE" -Force
+          Copy-Item "README.md" "$StageDir\README.md" -Force
+
+          $ZipPath = "release-assets\ModelBank-$env:TAG-windows-x64.zip"
+          Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force
+          Get-ChildItem release-assets
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x64 .tar.gz / .deb)
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Install PyInstaller and Pillow
+        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Build standalone modelbank binary, tarball, and .deb package
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          pyinstaller \
+            --noconfirm \
+            --clean \
+            --onefile \
+            --name modelbank \
+            --add-data "assets/modelbank_theme.css:assets" \
+            scripts/cli_entry.py
+
+          ./dist/modelbank version
+          ./dist/modelbank doctor
+
+          mkdir -p release-assets
+
+          # Standalone tar.gz
+          STAGE_TAR="linux-tar-stage"
+          rm -rf "${STAGE_TAR}"
+          mkdir -p "${STAGE_TAR}"
+          install -m 0755 dist/modelbank "${STAGE_TAR}/modelbank"
+          cp LICENSE README.md "${STAGE_TAR}/"
+          tar -czf "release-assets/ModelBank-${TAG}-linux-x64.tar.gz" -C "${STAGE_TAR}" .
+
+          # Debian/Ubuntu .deb package
+          DEB_ROOT="deb-stage/modelbank_${VER}_amd64"
+          rm -rf deb-stage
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/local/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps"
+
+          install -m 0755 dist/modelbank "${DEB_ROOT}/usr/local/bin/modelbank"
+
+          DEB_ROOT="${DEB_ROOT}" python3 - <<'PY'
+          import os
+          from PIL import Image
+          im = Image.open("assets/icons/modelbank_app_icon.png").convert("RGBA")
+          out_png = os.path.join(os.environ["DEB_ROOT"], "usr/share/icons/hicolor/512x512/apps/modelbank.png")
+          im.resize((512, 512), Image.Resampling.LANCZOS).save(out_png, "PNG")
+          PY
+
+          cat > "${DEB_ROOT}/usr/share/applications/modelbank.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=ModelBank Studio
+          Comment=Zero-dependency 4-tier self-evolving LLM serving engine & Studio
+          Exec=/usr/local/bin/modelbank desktop
+          Icon=modelbank
+          Terminal=false
+          Type=Application
+          Categories=Development;Science;
+          StartupWMClass=ModelBankStudio
+          EOF
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: modelbank
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Maintainer: ModelBank AI <modelbankai@gmail.com>
+          Homepage: https://modelbank.ai
+          Description: ModelBank Engine & ModelBank Studio
+           Zero-dependency, crash-proof, 4-tier RAMDisk+NVMe self-evolving LLM
+           serving engine with hot-plug multi-backend scaling, Knowledge Capsules,
+           and 256+N Omni-Experts.
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "release-assets/modelbank_${VER}_amd64.deb"
+          dpkg-deb --info "release-assets/modelbank_${VER}_amd64.deb"
+          ls -lh release-assets
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-python:
+    name: Build Python Package (.whl / .tar.gz)
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build
+
+      - name: Build universal wheel and sdist
+        shell: bash
+        run: |
+          python -m build --outdir release-assets
+          ls -lh release-assets
+
+      - name: Upload Python artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-python
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-tag, build-macos, build-windows, build-linux, build-python]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd downloaded-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+          # Extract release notes section for this version from CHANGELOG.md (fallback to summary)
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          cl = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").is_file() else ""
+          pat = re.compile(r"^## \[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pat.search(cl)
+          body = m.group(1).strip() if m else f"ModelBank {tag} cross-platform release."
+          Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+          PY
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --title "ModelBank ${TAG}" \
+              --notes-file release_notes.md \
+              downloaded-assets/*
+          else
+            gh release upload "${TAG}" downloaded-assets/* --clobber
+          fi

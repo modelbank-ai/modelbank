@@ -1,4 +1,4 @@
-"""Comprehensive 32-test live end-to-end verification, security & chaos suite for ModelBank v1.0.1."""
+"""Comprehensive 35-test live end-to-end verification, security & chaos suite for ModelBank v1.0.2."""
 
 from __future__ import annotations
 
@@ -3310,7 +3310,7 @@ class TestModelBankEngine(unittest.TestCase):
 
         from modelbank.ui import render_control_plane_html
 
-        ui_html = render_control_plane_html(default_model='foo";alert(1);//</script>', version="1.0.1")
+        ui_html = render_control_plane_html(default_model='foo";alert(1);//</script>', version="1.0.2")
         self.assertNotIn('var DEFAULT_MODEL = "foo";alert(1);', ui_html)
         self.assertNotIn('</script>', ui_html.split("var DEFAULT_MODEL = ")[1].split(";")[0])
 
@@ -3357,6 +3357,138 @@ class TestModelBankEngine(unittest.TestCase):
                 await srv.stop()
 
         asyncio.run(_sse_test())
+
+    def test_33_desktop_port_reuse_and_fallback(self) -> None:
+        """Desktop launcher reuses healthy ModelBank instances and falls back on busy ports."""
+        from modelbank.desktop import (
+            build_base_url,
+            is_modelbank_healthy,
+            resolve_desktop_port,
+        )
+
+        # 1) Reuse when healthy ModelBank already runs on preferred port
+        port, reused = resolve_desktop_port(
+            host="127.0.0.1",
+            preferred_port=8088,
+            max_port=8095,
+            health_fn=lambda h, p, _t: (h == "127.0.0.1" and p == 8088),
+            port_free_fn=lambda _h, _p: False,
+        )
+        self.assertEqual((port, reused), (8088, True))
+
+        # 2) Fallback to next free port when preferred port is held by another app
+        port, reused = resolve_desktop_port(
+            host="127.0.0.1",
+            preferred_port=8088,
+            max_port=8095,
+            health_fn=lambda _h, _p, _t: False,
+            port_free_fn=lambda _h, p: p >= 8091,
+        )
+        self.assertEqual((port, reused), (8091, False))
+
+        # 3) Exhausted range raises RuntimeError
+        with self.assertRaises(RuntimeError):
+            resolve_desktop_port(
+                host="127.0.0.1",
+                preferred_port=8088,
+                max_port=8090,
+                health_fn=lambda _h, _p, _t: False,
+                port_free_fn=lambda _h, _p: False,
+            )
+
+        # 4) Live health check against an actual ModelBankServer instance + IPv6 URL formatting
+        self.assertEqual(build_base_url("::1", 8088), "http://[::1]:8088")
+        self.assertEqual(build_base_url("0.0.0.0", 8088), "http://127.0.0.1:8088")
+
+        async def _probe_live() -> None:
+            cfg = ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "desk_hp"))
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                ok = await asyncio.to_thread(is_modelbank_healthy, h, p, 2.0)
+                self.assertTrue(ok)
+                reused_port, did_reuse = await asyncio.to_thread(
+                    resolve_desktop_port, h, p, p + 5
+                )
+                self.assertEqual((reused_port, did_reuse), (p, True))
+            finally:
+                await srv.stop()
+
+        asyncio.run(_probe_live())
+
+    def test_34_desktop_app_command_and_none_stdio_safety(self) -> None:
+        """Chromeless browser command builder works across OSes and handles PyInstaller None stdio."""
+        import sys as _sys
+        from unittest import mock
+
+        from modelbank.desktop import (
+            build_app_window_command,
+            ensure_safe_stdio,
+            safe_log,
+        )
+
+        profile = self.tmp_path / "desk_prof"
+        url = "http://127.0.0.1:8088/"
+
+        for plat, browser in (
+            ("darwin", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("win32", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ("linux", "/usr/bin/chromium"),
+        ):
+            cmd = build_app_window_command(
+                browser_path=browser,
+                url=url,
+                profile_dir=profile,
+                width=1440,
+                height=900,
+                platform_name=plat,
+            )
+            self.assertEqual(cmd[0], browser)
+            self.assertIn(f"--app={url}", cmd)
+            self.assertIn("--window-size=1440,900", cmd)
+            self.assertIn(f"--user-data-dir={profile}", cmd)
+            if plat == "linux":
+                self.assertIn("--class=ModelBankStudio", cmd)
+
+        # PyInstaller --noconsole safety: sys.stdout / sys.stderr may be None
+        log_file = self.tmp_path / "desktop_test.log"
+        with mock.patch.object(_sys, "stdout", None), mock.patch.object(_sys, "stderr", None):
+            safe_log("noconsole-probe-message", log_path=log_file, echo=True)
+            ensure_safe_stdio()
+            self.assertIsNotNone(_sys.stdout)
+            self.assertIsNotNone(_sys.stderr)
+            print("safe-print-after-ensure")
+        log_text = log_file.read_text(encoding="utf-8")
+        self.assertIn("noconsole-probe-message", log_text)
+
+    def test_35_ui_meipass_css_resolution_and_cli_desktop_parser(self) -> None:
+        """ui.load_theme_css prefers PyInstaller sys._MEIPASS and CLI wires `modelbank desktop`."""
+        import sys as _sys
+        from unittest import mock
+
+        from modelbank.cli import build_parser
+        from modelbank.ui import load_theme_css
+
+        fake_meipass = self.tmp_path / "fake_meipass"
+        css_dir = fake_meipass / "assets"
+        css_dir.mkdir(parents=True, exist_ok=True)
+        sentinel = "/* MEIPASS_THEME_SENTINEL_102 */\n:root { --accent-live: #22C55E; }\n"
+        (css_dir / "modelbank_theme.css").write_text(sentinel, encoding="utf-8")
+
+        with mock.patch.object(_sys, "_MEIPASS", str(fake_meipass), create=True):
+            loaded = load_theme_css()
+        self.assertEqual(loaded, sentinel)
+
+        # Normal repo lookup still loads the real stylesheet with v1.0.2 header
+        repo_css = load_theme_css()
+        self.assertIn("ModelBank Studio Design Token", repo_css)
+        self.assertIn("v1.0.2", repo_css)
+
+        # CLI parser includes `desktop` subcommand
+        parsed = build_parser().parse_args(["desktop", "--port", "8099", "--no-browser"])
+        self.assertEqual(parsed.command, "desktop")
+        self.assertEqual(parsed.port, 8099)
+        self.assertTrue(parsed.no_browser)
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ from .web_guard import (
     WebEvidenceResult,
 )
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 __all__ = [
     "__version__",
@@ -95,6 +95,7 @@ __all__ = [
     "normalize_and_guard_tool_calls",
     "ModelBankServer",
     "run_server",
+    "launch_desktop",
 ]
 
 
@@ -103,4 +104,8 @@ def __getattr__(name: str):
         from . import server as _server
 
         return getattr(_server, name)
+    if name == "launch_desktop":
+        from . import desktop as _desktop
+
+        return getattr(_desktop, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

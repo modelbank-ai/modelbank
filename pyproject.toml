@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modelbank"
-version = "1.0.1"
+version = "1.0.2"
 description = "ModelBank Engine & ModelBank Studio — Zero-dependency, crash-proof, 4-tier RAMDisk+NVMe self-evolving LLM serving engine with hot-plug multi-backend scaling, Knowledge Capsules, and 256+N Omni-Experts."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -53,6 +53,7 @@ X = "https://x.com/MaxChinaMax"
 
 [project.scripts]
 modelbank = "modelbank.cli:main"
+modelbank-desktop = "modelbank.desktop:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

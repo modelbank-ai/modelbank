@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import sys
 from pathlib import Path
 
 _DEFAULT_THEME_CSS = """\
@@ -129,13 +130,18 @@ _DEFAULT_THEME_CSS = """\
 
 
 def load_theme_css() -> str:
-    """Load assets/modelbank_theme.css when present, else return embedded design tokens."""
-    repo_css = Path(__file__).resolve().parent.parent / "assets" / "modelbank_theme.css"
-    try:
-        if repo_css.is_file():
-            return repo_css.read_text(encoding="utf-8")
-    except OSError:
-        pass
+    """Load assets/modelbank_theme.css (checking PyInstaller _MEIPASS first), else return embedded design tokens."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "modelbank_theme.css")
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / "modelbank_theme.css")
+    for css_path in candidates:
+        try:
+            if css_path.is_file():
+                return css_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
     return _DEFAULT_THEME_CSS
 
 
@@ -1413,7 +1419,7 @@ __MODELBANK_THEME_CSS__
             <circle cx="26.2" cy="24.2" r="2.8" fill="#22C55E"/>
           </svg>
           <span class="brand-name">ModelBank</span>
-          <span class="brand-ver">v1.0.1</span>
+          <span class="brand-ver">v1.0.2</span>
         </div>
         <button id="toggle-search-btn" class="rail-icon-btn" type="button" title="搜索对话 / Search">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -4217,7 +4223,7 @@ __MODELBANK_THEME_CSS__
 
 def render_control_plane_html(
     default_model: str = "ModelBank/ModelBank-MB1-Ultra",
-    version: str = "1.0.1",
+    version: str = "1.0.2",
 ) -> str:
     """Render the complete zero-dependency single-file ModelBank Studio Web UI."""
     safe_model = html.escape(default_model, quote=True)

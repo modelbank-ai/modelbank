@@ -37,7 +37,7 @@ from .tool_guard import _fenced_code_spans, _in_spans, normalize_and_guard_tool_
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 MAX_REQ_BYTES = 4 * 1024 * 1024
 MAX_RESP_BYTES = 16 * 1024 * 1024

@@ -2,6 +2,18 @@
 
 All notable changes to **ModelBank** (`ModelBank Engine` + `ModelBank Studio`) are documented in this file.
 
+## [1.0.2] - 2026-12-30
+
+### Added
+- **Cross-Platform Desktop App Launcher (`modelbank/desktop.py`, `modelbank/cli.py`, `pyproject.toml`)**: Added pure-stdlib `launch_desktop()`, `modelbank desktop`, and `modelbank-desktop` entrypoint. Reuses an already-healthy ModelBank instance on `127.0.0.1:8088` without failing with `Address already in use`, automatically falls back to the next free port in `8088..8120` when another app occupies the port, waits for `/health` == 200, opens **ModelBank Studio** in a standalone chromeless app window (`--app=... --window-size=1440,900` via Chrome/Edge/Brave/Chromium with isolated `~/.modelbank/desktop_profile`) with graceful OS-native browser fallback, writes diagnostics to `~/.modelbank/desktop.log`, handles `SIGINT`/`SIGTERM`, and guards against `None` `sys.stdout`/`sys.stderr` under PyInstaller `--noconsole`.
+- **Brand-Unified Multi-Platform App Icons (`assets/icons/`, `scripts/generate_icons.py`)**: Generated 4x-supersampled razor-sharp `#0A0A0A` rounded-square double-line white `M` + `#22C55E` live emerald dot icons in `assets/icons/modelbank_app_icon.png` (`1024x1024`), `assets/icons/ModelBank.icns` (macOS HIG iconset via `iconutil`), and `assets/icons/ModelBank.ico` (16/32/48/64/128/256 Windows multi-size icon).
+- **One-Line Installers & macOS DMG Builder (`scripts/install.sh`, `scripts/install.ps1`, `scripts/build_macos_dmg.py`, `scripts/desktop_entry.py`, `scripts/cli_entry.py`)**: Added macOS/Linux `curl | bash` installer, Windows PowerShell `irm | iex` installer, and `hdiutil` drag-to-Applications `.dmg` packager.
+- **Automated Cross-Platform CI & Release Workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Runs the full unit/security suite on `ubuntu-latest`, `macos-latest`, and `windows-latest` across Python 3.10 & 3.12; builds and publishes standalone macOS (`arm64` `.dmg`/`.zip`), Windows (`x64` `.exe`/`.zip`), Linux (`x64` `.tar.gz`/`.deb`), Python (`.whl`/`.tar.gz`), and `SHA256SUMS.txt` on every `v*` tag or manual `workflow_dispatch`.
+- **Regression Tests (`test_33`..`test_35` in `tests/test_modelbank.py`)**: Added coverage for desktop port reuse/fallback, cross-platform chromeless command builder, PyInstaller `None` stdio safety, and `_MEIPASS` CSS asset resolution.
+
+### Fixed
+- **PyInstaller Frozen Asset Resolution (`modelbank/ui.py`)**: `load_theme_css()` now checks `sys._MEIPASS/assets/modelbank_theme.css` first before falling back to the repository-relative path and embedded tokens so frozen `.app`/`.exe`/ELF binaries always load the full theme stylesheet.
+
 ## [1.0.1] - 2026-12-30
 
 ### Security & Hardening
