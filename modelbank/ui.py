@@ -658,7 +658,7 @@ __MODELBANK_THEME_CSS__
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--mb-radius-3xl);
-      padding: 16px 16px 12px 18px;
+      padding: 16px 16px 14px 16px;
       box-shadow: var(--shadow-composer);
       transition: border-color 160ms ease, box-shadow 160ms ease;
     }
@@ -714,20 +714,30 @@ __MODELBANK_THEME_CSS__
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 8px 10px;
       padding-top: 6px;
     }
-    .composer-left,
+    .composer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1 1 220px;
+      min-width: 0;
+    }
     .composer-right {
       display: flex;
       align-items: center;
       gap: 6px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+      margin-left: auto;
     }
 
     /* Circular + Button & Floating Capabilities Popover */
     .plus-menu-wrap {
       position: relative;
+      flex-shrink: 0;
     }
     .plus-circle-btn {
       width: 32px;
@@ -766,6 +776,11 @@ __MODELBANK_THEME_CSS__
       padding: 6px;
       box-shadow: var(--shadow-popover);
       z-index: 60;
+    }
+    /* In centered empty-chat mode, open popovers cleanly DOWNWARD so they never cover the logo, greeting, or input */
+    .chat-body-wrap.is-empty .floating-popover {
+      bottom: auto;
+      top: calc(100% + 10px);
     }
     .floating-popover.align-right {
       left: auto;
@@ -820,16 +835,20 @@ __MODELBANK_THEME_CSS__
 
     /* Inline Compact Feature Chips Next to + */
     .inline-cap-pills {
-      display: inline-flex;
+      display: flex;
       align-items: center;
       gap: 5px;
       flex-wrap: wrap;
+      min-width: 0;
     }
     .cap-chip {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 4px 9px;
+      height: 26px;
+      line-height: 1;
+      padding: 0 9px;
+      box-sizing: border-box;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--bg-surface-subtle);
@@ -837,8 +856,12 @@ __MODELBANK_THEME_CSS__
       font-size: 11.5px;
       font-weight: 500;
       font-family: var(--mb-font-sans);
+      white-space: nowrap;
       cursor: pointer;
       transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+    }
+    .cap-chip svg {
+      flex-shrink: 0;
     }
     .cap-chip:hover {
       border-color: var(--border-hover);
@@ -872,8 +895,16 @@ __MODELBANK_THEME_CSS__
       font-size: 12px;
       font-weight: 500;
       font-family: var(--mb-font-sans);
+      white-space: nowrap;
+      max-width: 240px;
       cursor: pointer;
       transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+    }
+    #composer-model-short {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 150px;
     }
     .model-effort-btn:hover {
       background: var(--bg-hover);
@@ -957,6 +988,21 @@ __MODELBANK_THEME_CSS__
     .send-circle-btn:disabled {
       opacity: 0.42;
       cursor: not-allowed;
+    }
+    .send-circle-btn.is-stopping {
+      background: #BE123C;
+      color: #FFFFFF;
+      box-shadow: 0 3px 14px rgba(190, 18, 60, 0.30);
+    }
+    .send-circle-btn.is-stopping:hover:not(:disabled) {
+      background: #9F1239;
+    }
+    [data-theme="dark"] .send-circle-btn.is-stopping {
+      background: #FB7185;
+      color: #4C0519;
+    }
+    [data-theme="dark"] .send-circle-btn.is-stopping:hover:not(:disabled) {
+      background: #FDA4AF;
     }
 
     /* Whisper-Light Quick Prompt Pills Below Composer */
@@ -1156,6 +1202,7 @@ __MODELBANK_THEME_CSS__
       display: flex;
       flex-direction: column;
       gap: 4px;
+      min-width: 0;
       padding-right: 12px;
       border-right: 1px solid var(--border);
     }
@@ -1174,6 +1221,7 @@ __MODELBANK_THEME_CSS__
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      min-width: 0;
       padding: 10px 12px;
       border-radius: 10px;
       background: var(--bg-surface-subtle);
@@ -1183,7 +1231,7 @@ __MODELBANK_THEME_CSS__
       color: var(--text-secondary);
       overflow: hidden;
     }
-    .cmd-code { overflow-x: auto; white-space: nowrap; scrollbar-width: none; flex: 1; }
+    .cmd-code { overflow-x: auto; white-space: nowrap; scrollbar-width: none; flex: 1; min-width: 0; }
     .cmd-code::-webkit-scrollbar { display: none; }
 
     /* View 3: 4-Tier Flow & Watermarks & Pool */
@@ -1197,8 +1245,9 @@ __MODELBANK_THEME_CSS__
     .tier-card {
       background: var(--bg-surface);
       border: 1px solid var(--border);
+      border-top-width: 3px;
       border-radius: var(--mb-radius-lg);
-      padding: 17px 17px 16px;
+      padding: 16px 17px 16px;
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -1206,13 +1255,12 @@ __MODELBANK_THEME_CSS__
       overflow: hidden;
       box-shadow: var(--shadow-card);
     }
-    .tier-card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; }
-    .tier-0::before { background: #18181B; }
-    [data-theme="dark"] .tier-0::before { background: #E4E4E7; }
-    .tier-1::before { background: #22C55E; }
-    .tier-2::before { background: #71717A; }
-    .tier-3::before { background: #007552; }
-    [data-theme="dark"] .tier-3::before { background: #16A34A; }
+    .tier-0 { border-top-color: #18181B; }
+    [data-theme="dark"] .tier-0 { border-top-color: #E4E4E7; }
+    .tier-1 { border-top-color: #22C55E; }
+    .tier-2 { border-top-color: #71717A; }
+    .tier-3 { border-top-color: #007552; }
+    [data-theme="dark"] .tier-3 { border-top-color: #16A34A; }
     .tier-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .tier-kicker { font-family: var(--mb-font-mono); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
     .tier-name { font-size: 14px; font-weight: 650; color: var(--text-primary); margin-top: -2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1280,7 +1328,8 @@ __MODELBANK_THEME_CSS__
     .expert-card { display: flex; flex-direction: column; gap: 12px; }
     .expert-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
     .expert-icon-box { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; background: var(--bg-surface-subtle); border: 1px solid var(--border); flex-shrink: 0; }
-    .expert-stats-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-muted); font-family: var(--mb-font-mono); }
+    .expert-stats-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-muted); font-family: var(--mb-font-mono); }
+    .expert-stats-row .cfg-expert-btn { flex-shrink: 0; margin-left: auto; }
 
     /* Settings & Credits Modal */
     .modal-overlay {
@@ -1419,7 +1468,7 @@ __MODELBANK_THEME_CSS__
             <circle cx="26.2" cy="24.2" r="2.8" fill="#22C55E"/>
           </svg>
           <span class="brand-name">ModelBank</span>
-          <span class="brand-ver">v1.0.3</span>
+          <span class="brand-ver">v__MODELBANK_VERSION__</span>
         </div>
         <button id="toggle-search-btn" class="rail-icon-btn" type="button" title="搜索对话 / Search">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -1430,7 +1479,7 @@ __MODELBANK_THEME_CSS__
         <input id="sidebar-search-input" class="sidebar-search-input" type="search" placeholder="筛选对话…" />
       </div>
 
-      <!-- 5 Calm Icon + Label Links -->
+      <!-- 3 Calm Primary Links + Collapsible Advanced Drawer (Zero Bloat) -->
       <nav class="nav-links" aria-label="Primary Views">
         <button id="nav-chat-btn" class="nav-link active" type="button" data-view="chat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
@@ -1438,20 +1487,25 @@ __MODELBANK_THEME_CSS__
         </button>
         <button class="nav-link" type="button" data-view="models">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-          <span data-i18n="nav_models">模型中心</span>
-        </button>
-        <button class="nav-link" type="button" data-view="cluster">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1.5"/><rect x="2" y="10" width="20" height="5" rx="1.5"/><rect x="2" y="17" width="20" height="5" rx="1.5"/></svg>
-          <span data-i18n="nav_cluster">四级存储与扩容</span>
+          <span data-i18n="nav_models">模型与硬件</span>
         </button>
         <button class="nav-link" type="button" data-view="knowledge">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
           <span data-i18n="nav_knowledge">知识胶囊</span>
         </button>
-        <button class="nav-link" type="button" data-view="experts">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-          <span data-i18n="nav_experts">全模态专家</span>
-        </button>
+        <details id="nav-advanced-details" style="margin-top:4px;">
+          <summary style="list-style:none;cursor:pointer;padding:6px 10px;font-size:11.5px;font-weight:600;color:var(--text-faint);display:flex;align-items:center;justify-content:space-between;user-select:none;" data-i18n="nav_advanced">高级工具 ▾</summary>
+          <div style="display:flex;flex-direction:column;gap:2px;margin-top:2px;">
+            <button class="nav-link" type="button" data-view="cluster">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1.5"/><rect x="2" y="10" width="20" height="5" rx="1.5"/><rect x="2" y="17" width="20" height="5" rx="1.5"/></svg>
+              <span data-i18n="nav_cluster">四级存储与扩容</span>
+            </button>
+            <button class="nav-link" type="button" data-view="experts">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+              <span data-i18n="nav_experts">全模态专家</span>
+            </button>
+          </div>
+        </details>
       </nav>
 
       <!-- Projects & Recents -->
@@ -1630,6 +1684,7 @@ __MODELBANK_THEME_CSS__
                       </div>
                       <div class="pop-divider"></div>
                       <div style="font-size:11px;font-weight:600;color:var(--text-faint);padding:4px 8px;" data-i18n="pop_model_hdr">推理模型 (Model)</div>
+                      <div id="discovered-models-list"></div>
                       <button type="button" class="pop-item" data-model-choice="ModelBank/ModelBank-MB1-Ultra">
                         <span class="pop-item-left" style="font-family:var(--mb-font-mono);font-size:12px;">ModelBank-MB1-Ultra</span>
                         <span class="mb-badge mb-badge-gold">3B Active</span>
@@ -1701,25 +1756,48 @@ __MODELBANK_THEME_CSS__
 
             <div class="hw-banner">
               <div class="hw-metric">
+                <div class="hw-metric-label" data-i18n="hw_gpu_label">本机显卡 / 统一内存</div>
+                <div id="hw-gpu-val" class="hw-metric-val">Detecting…</div>
+                <div id="hw-gpu-sub" class="hw-metric-sub">NVIDIA / AMD / AI Max+ / Apple M</div>
+              </div>
+              <div class="hw-metric">
                 <div class="hw-metric-label" data-i18n="hw_ram_label">本机可用内存 (RAM)</div>
                 <div id="hw-ram-val" class="hw-metric-val">--%</div>
                 <div id="hw-ram-sub" class="hw-metric-sub">--</div>
               </div>
               <div class="hw-metric">
-                <div class="hw-metric-label" data-i18n="hw_ssd_label">NVMe SSD 可用余量</div>
+                <div class="hw-metric-label" data-i18n="hw_ssd_label">NVMe SSD &amp; RAMDisk</div>
                 <div id="hw-ssd-val" class="hw-metric-val">-- GB</div>
                 <div id="hw-ssd-sub" class="hw-metric-sub">--% free</div>
+                <div id="hw-ramdisk-val" style="display:none;">memory_lru</div>
+                <div id="hw-ramdisk-sub" style="display:none;"></div>
               </div>
-              <div class="hw-metric">
-                <div class="hw-metric-label" data-i18n="hw_ramdisk_label">Tier-0 RAMDisk 加速层</div>
-                <div id="hw-ramdisk-val" class="hw-metric-val">memory_lru</div>
-                <div id="hw-ramdisk-sub" class="hw-metric-sub">&lt; 0.05 ms hot hits</div>
+              <div class="hw-metric" style="min-width:0;">
+                <div class="hw-metric-label" data-i18n="hw_rec_label">一键最优适配方案</div>
+                <div style="margin-top:2px;max-width:100%;"><span id="hw-rec-badge" class="mb-badge mb-badge-emerald mb-badge-sans" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:middle;">Auto-Detecting…</span></div>
+                <div id="hw-rec-sub" class="hw-metric-sub" style="margin-top:3px;" data-i18n="hw_rec_desc">支持 4G/8G/12G 显卡、AI Max+ 395/495 与 Apple M</div>
               </div>
-              <div class="hw-metric">
-                <div class="hw-metric-label" data-i18n="hw_rec_label">智能分级推荐</div>
-                <div style="margin-top:2px;"><span id="hw-rec-badge" class="mb-badge mb-badge-emerald mb-badge-sans">Strata v3 四级流式</span></div>
-                <div id="hw-rec-sub" class="hw-metric-sub" style="margin-top:3px;" data-i18n="hw_rec_desc">兼顾显存、内存与 SSD 吞吐</div>
+            </div>
+
+            <!-- One-Click Universal Hardware Auto-Launcher Card (4G/8G/12G + NVIDIA/AMD/AI Max+ 395/495/Apple M) -->
+            <div class="mb-card" style="margin-bottom:18px;display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <div style="font-size:15px;font-weight:700;color:var(--text-primary);" id="hw-headline" data-i18n="hw_launcher_title">全平台一键智能加速启动器（4G / 8G / 12G · NVIDIA / AMD / AI Max+ 395/495 / Apple M）</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);margin-top:3px;" id="hw-tip-line" data-i18n="hw_launcher_sub">自动识别显存与统一内存，4G/8G 显卡自动启用 3B 激活热主干驻显存 MoE 分流，告别 OOM。</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span id="rt-status-pill" class="mb-badge mb-badge-slate">Idle</span>
+                  <button id="hw-refresh-btn" type="button" class="mb-btn mb-btn-ghost mb-btn-sm" data-i18n="hw_refresh_btn">重新探测硬件</button>
+                  <button id="rt-launch-auto-btn" type="button" class="mb-btn mb-btn-primary mb-btn-sm" data-i18n="rt_launch_btn">⚡ 一键本地启动最优档</button>
+                  <button id="rt-stop-btn" type="button" class="mb-btn mb-btn-danger mb-btn-sm" style="display:none;" data-i18n="rt_stop_btn">停止本地引擎</button>
+                </div>
               </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <input id="rt-model-path-input" class="mb-input mb-input-mono" style="flex:1;min-width:240px;" type="text" placeholder="可选：填入本地 .gguf 文件路径（留空则直接按 Hugging Face 官方仓库启动）" />
+                <span id="rt-feedback-msg" style="font-size:12px;color:var(--text-muted);"></span>
+              </div>
+              <div id="hw-tiers-grid" class="grid-2" style="margin-top:2px;"></div>
             </div>
 
             <div class="grid-2">
@@ -1727,7 +1805,7 @@ __MODELBANK_THEME_CSS__
                 <div class="model-card-head">
                   <div>
                     <div class="model-card-name">Strata v3</div>
-                    <div class="model-card-sub">Compact / Balanced / Strata-Ultra</div>
+                    <div class="model-card-sub">Compact / Balanced / Strata-Ultra (+PLE companions)</div>
                   </div>
                   <span class="mb-badge mb-badge-cyan mb-badge-sans" data-i18n="fmt_strata_tag">GPU + RAM + CPU + SSD 四级流式推荐</span>
                 </div>
@@ -1737,7 +1815,7 @@ __MODELBANK_THEME_CSS__
                 <div class="spec-pills">
                   <span class="mb-badge mb-badge-gold">3B / 35B MoE</span>
                   <span class="mb-badge mb-badge-indigo">8–24 GB VRAM + RAM/NVMe</span>
-                  <span class="mb-badge mb-badge-slate">~20–32 GB</span>
+                  <span class="mb-badge mb-badge-slate">15.3–28.1 GB</span>
                   <span class="mb-badge mb-badge-emerald" data-i18n="spec_vision_lossless">Vision 无损</span>
                 </div>
                 <div class="cmd-box">
@@ -1753,7 +1831,7 @@ __MODELBANK_THEME_CSS__
                 <div class="model-card-head">
                   <div>
                     <div class="model-card-name">Dynamic 2.0 GGUF</div>
-                    <div class="model-card-sub">UD-Q4_K_XL / Q3 / Q2 / Q8_0</div>
+                    <div class="model-card-sub">UD-Q4_K_XL ~38.2 GB &middot; UD-Q2_K_XL ~27.6 GB &middot; UD-IQ2_XXS ~25.4 GB + 0.9 GB Vision mmproj</div>
                   </div>
                   <span class="mb-badge mb-badge-emerald mb-badge-sans" data-i18n="fmt_gguf_tag">Mac / PC 单机开箱首选</span>
                 </div>
@@ -1763,7 +1841,7 @@ __MODELBANK_THEME_CSS__
                 <div class="spec-pills">
                   <span class="mb-badge mb-badge-gold">3B / 35B MoE</span>
                   <span class="mb-badge mb-badge-indigo">24–64 GB Unified / RAM</span>
-                  <span class="mb-badge mb-badge-slate">~18–26 GB</span>
+                  <span class="mb-badge mb-badge-slate">~25–38 GB</span>
                   <span class="mb-badge mb-badge-emerald" data-i18n="spec_vision_lossless">Vision 无损</span>
                 </div>
                 <div class="cmd-box">
@@ -1779,7 +1857,7 @@ __MODELBANK_THEME_CSS__
                 <div class="model-card-head">
                   <div>
                     <div class="model-card-name">Official 2D Blockwise FP8</div>
-                    <div class="model-card-sub">vLLM PagedAttention + Prefix KV</div>
+                    <div class="model-card-sub">2D [128,128] FP8 + PLE FP8 &middot; vLLM PagedAttention</div>
                   </div>
                   <span class="mb-badge mb-badge-indigo mb-badge-sans" data-i18n="fmt_fp8_tag">数据中心高并发高吞吐</span>
                 </div>
@@ -1789,7 +1867,7 @@ __MODELBANK_THEME_CSS__
                 <div class="spec-pills">
                   <span class="mb-badge mb-badge-gold">3B / 35B MoE</span>
                   <span class="mb-badge mb-badge-cyan">64–96 GB GPU + vLLM</span>
-                  <span class="mb-badge mb-badge-slate">~36 GB</span>
+                  <span class="mb-badge mb-badge-slate">~60.2 GB</span>
                   <span class="mb-badge mb-badge-emerald" data-i18n="spec_vision_lossless">Vision 无损</span>
                 </div>
                 <div class="cmd-box">
@@ -1805,7 +1883,7 @@ __MODELBANK_THEME_CSS__
                 <div class="model-card-head">
                   <div>
                     <div class="model-card-name">Standalone BF16 Flagship</div>
-                    <div class="model-card-sub">Full-Precision Research &amp; Offline RPO</div>
+                    <div class="model-card-sub">69.1 GB active GPU + PLE &middot; Research &amp; Offline RPO</div>
                   </div>
                   <span class="mb-badge mb-badge-platinum mb-badge-sans" data-i18n="fmt_bf16_tag">科研与微调满血原版</span>
                 </div>
@@ -1815,7 +1893,7 @@ __MODELBANK_THEME_CSS__
                 <div class="spec-pills">
                   <span class="mb-badge mb-badge-gold">3B / 35B MoE</span>
                   <span class="mb-badge mb-badge-cyan">96 GB+ GPU</span>
-                  <span class="mb-badge mb-badge-slate">~70 GB</span>
+                  <span class="mb-badge mb-badge-slate">~113.7 GB</span>
                   <span class="mb-badge mb-badge-emerald" data-i18n="spec_vision_lossless">Vision 无损</span>
                 </div>
                 <div class="cmd-box">
@@ -2383,16 +2461,24 @@ __MODELBANK_THEME_CSS__
       var VALID_VIEWS = ["chat", "models", "cluster", "knowledge", "experts"];
       var THREADS_KEY = "modelbank_studio_threads_v1";
       var ADMIN_KEY_STORAGE = "modelbank_admin_api_key";
-      var MAX_IMAGE_BYTES = 2.5 * 1024 * 1024;
+      var MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
       var I18N = {
         zh: {
           page_title: "ModelBank Studio — ModelBank AI",
           nav_new_chat: "新对话",
-          nav_models: "模型中心",
+          nav_models: "模型与硬件",
+          nav_advanced: "高级工具 ▾",
           nav_cluster: "四级存储与扩容",
           nav_knowledge: "知识胶囊",
           nav_experts: "全模态专家",
+          hw_gpu_label: "本机显卡 / 统一内存",
+          hw_launcher_title: "全平台一键智能加速启动器（4G / 8G / 12G · NVIDIA / AMD / AI Max+ 395/495 / Apple M）",
+          hw_launcher_sub: "自动识别显存与统一内存，4G/8G 显卡自动启用 3B 激活热主干驻显存 MoE 分流，告别 OOM。",
+          hw_refresh_btn: "重新探测硬件",
+          rt_launch_btn: "⚡ 一键本地启动最优档",
+          rt_stop_btn: "停止本地引擎",
+          rt_model_path_placeholder: "可选：填入本地 .gguf 文件路径（留空则直接按 Hugging Face 官方仓库启动）",
           rail_projects: "项目",
           rail_recents: "最近对话",
           proj_shader: "3D Shader 实验室",
@@ -2407,7 +2493,7 @@ __MODELBANK_THEME_CSS__
           admin_key_saved: "管理密钥已保存到当前会话 ✓",
           admin_key_cleared: "已清除管理密钥",
           admin_key_required: "需要管理密钥 (HTTP 401)，请在设置中输入 Admin API Key",
-          image_too_large: "图片超过 2.5 MB 上限，请压缩后再上传。",
+          image_too_large: "图片超过 8 MB 上限，请压缩后再上传。",
           tool_call_label: "工具调用",
           web_auto_badge: "Web Auto",
           web_offline_badge: "纯离线",
@@ -2556,10 +2642,18 @@ __MODELBANK_THEME_CSS__
         en: {
           page_title: "ModelBank Studio — ModelBank AI",
           nav_new_chat: "New chat",
-          nav_models: "Model hub",
+          nav_models: "Models & Hardware",
+          nav_advanced: "Advanced ▾",
           nav_cluster: "Storage & Cluster",
           nav_knowledge: "Knowledge Capsule",
           nav_experts: "Omni Experts",
+          hw_gpu_label: "GPU / Unified Memory",
+          hw_launcher_title: "Universal 1-Click Auto-Tuner (4G / 8G / 12G · NVIDIA / AMD / AI Max+ 395/495 / Apple M)",
+          hw_launcher_sub: "Auto-detects VRAM & unified memory; enables 3B-active MoE Spine-on-GPU offload on 4G/8G cards with zero OOM.",
+          hw_refresh_btn: "Re-scan Hardware",
+          rt_launch_btn: "⚡ 1-Click Launch Optimal",
+          rt_stop_btn: "Stop Local Engine",
+          rt_model_path_placeholder: "Optional: local .gguf / .strata path (leave blank to launch from Hugging Face repo)",
           rail_projects: "Projects",
           rail_recents: "Recents",
           proj_shader: "3D Shader Lab",
@@ -2574,7 +2668,7 @@ __MODELBANK_THEME_CSS__
           admin_key_saved: "Admin API Key saved for this session ✓",
           admin_key_cleared: "Admin API Key cleared",
           admin_key_required: "Admin API Key required (HTTP 401) — enter it in Settings",
-          image_too_large: "Image exceeds 2.5 MB limit; please resize before uploading.",
+          image_too_large: "Image exceeds 8 MB limit; please resize before uploading.",
           tool_call_label: "Tool Call",
           web_auto_badge: "Web Auto",
           web_offline_badge: "Offline",
@@ -2828,7 +2922,9 @@ __MODELBANK_THEME_CSS__
         searchFilter: "",
         lastStatus: null,
         lastBackends: null,
-        lastExperts: null
+        lastExperts: null,
+        lastRuntime: null,
+        hardwarePlan: null
       };
 
       function t(key) {
@@ -3033,7 +3129,24 @@ __MODELBANK_THEME_CSS__
         if (el) el.textContent = kStr;
       }
 
+      function shortModelLabel(modelStr) {
+        var clean = String(modelStr || "").trim().replace(/\\/+$/, "");
+        if (!clean) return DEFAULT_MODEL.split("/").pop();
+        return clean.indexOf("/") !== -1 ? clean.split("/").pop() : clean;
+      }
+
+      function cancelActiveStreamForNav() {
+        state.chatRunSeq = (state.chatRunSeq || 0) + 1;
+        if (state.abortController) {
+          try { state.abortController.abort(); } catch (_e) {}
+          state.abortController = null;
+        }
+        state.streaming = false;
+        setSendButtonMode(false);
+      }
+
       function startFreshChat() {
+        cancelActiveStreamForNav();
         state.activeThreadId = null;
         state.conversation = [];
         clearPendingImage();
@@ -3051,6 +3164,7 @@ __MODELBANK_THEME_CSS__
           if (state.threads[i].id === threadId) { found = state.threads[i]; break; }
         }
         if (!found) return;
+        cancelActiveStreamForNav();
         state.activeThreadId = found.id;
         state.conversation = [];
         var listEl = document.getElementById("chat-messages-list");
@@ -3126,6 +3240,10 @@ __MODELBANK_THEME_CSS__
         for (var j = 0; j < navs.length; j++) {
           navs[j].classList.toggle("active", navs[j].getAttribute("data-view") === viewName);
         }
+        if (viewName === "cluster" || viewName === "experts") {
+          var advDrawer = document.getElementById("nav-advanced-details");
+          if (advDrawer) advDrawer.open = true;
+        }
         closeMobileSidebar();
         if (!skipUrl) syncUrlParams();
       }
@@ -3151,7 +3269,7 @@ __MODELBANK_THEME_CSS__
       function setActiveModel(modelStr) {
         var clean = String(modelStr || "").trim() || DEFAULT_MODEL;
         state.model = clean;
-        var shortName = clean.indexOf("/") !== -1 ? clean.split("/").pop() : clean;
+        var shortName = shortModelLabel(clean);
         var el = document.getElementById("composer-model-short");
         if (el) el.textContent = shortName;
         var inp = document.getElementById("custom-model-input");
@@ -3227,10 +3345,13 @@ __MODELBANK_THEME_CSS__
         if (kbContentIn) kbContentIn.placeholder = t("kb_content_placeholder");
         var expDescIn = document.getElementById("exp-desc-input");
         if (expDescIn) expDescIn.placeholder = t("exp_desc_placeholder");
+        var rtModelIn = document.getElementById("rt-model-path-input");
+        if (rtModelIn) rtModelIn.placeholder = t("rt_model_path_placeholder");
         setEffort(state.effort);
         renderCapabilityChips();
         renderRecentsList();
         if (state.lastStatus) renderTelemetryViews();
+        if (state.hardwarePlan) renderHardwarePanel(state.hardwarePlan, state.lastRuntime);
       }
 
       function setLanguage(lang, skipUrl) {
@@ -3323,15 +3444,29 @@ __MODELBANK_THEME_CSS__
 
       function splitThinkTags(rawText) {
         var text = String(rawText || "");
-        var closed = text.match(/<think>([\\s\\S]*?)<\\/think>/i);
-        if (closed) {
-          return { reasoning: closed[1].trim(), answer: text.replace(closed[0], "").trim() };
+        var reasons = [];
+        // Handle Qwen3/Qwen4 prefilled <think> prompt producing leading orphan </think>
+        var firstOpen = text.search(/<think\\s*>/i);
+        var firstClose = text.search(/<\\/think\\s*>/i);
+        if (firstClose !== -1 && (firstOpen === -1 || firstClose < firstOpen)) {
+          var preClose = text.slice(0, firstClose).trim();
+          if (preClose) reasons.push(preClose);
+          text = text.replace(/^[\\s\\S]*?<\\/think\\s*>/i, "");
         }
-        var openMatch = text.match(/<think>([\\s\\S]*)$/i);
+        // Strip all closed <think>...</think> blocks globally
+        text = text.replace(/<think\\s*>([\\s\\S]*?)<\\/think\\s*>/gi, function (_m, inner) {
+          var trimmed = String(inner || "").trim();
+          if (trimmed) reasons.push(trimmed);
+          return "";
+        });
+        // Handle trailing unclosed <think>... while streaming
+        var openMatch = text.match(/<think\\s*>([\\s\\S]*)$/i);
         if (openMatch) {
-          return { reasoning: openMatch[1].trim(), answer: text.slice(0, openMatch.index).trim() };
+          var tailThink = String(openMatch[1] || "").trim();
+          if (tailThink) reasons.push(tailThink);
+          text = text.slice(0, openMatch.index);
         }
-        return { reasoning: "", answer: text };
+        return { reasoning: reasons.join("\\n\\n").trim(), answer: text.trim() };
       }
 
       /* ==============================================================
@@ -3387,7 +3522,7 @@ __MODELBANK_THEME_CSS__
           '<span class="assistant-avatar-mini">' +
             '<svg width="22" height="22" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="7" fill="#0A0A0A"/><path d="M7.5 23V9.5H11.2L15.5 17.1L19.8 9.5H23.5V23H20.3V14.6L16.5 21H14.5L10.7 14.6V23H7.5Z" fill="#FFFFFF"/><circle cx="26.2" cy="24.2" r="2.8" fill="#22C55E"/></svg>' +
           '</span>' +
-          '<span>' + escapeHtml(state.model.split("/").pop()) + '</span>';
+          '<span>' + escapeHtml(shortModelLabel(state.model)) + '</span>';
 
         var thinkDetails = document.createElement("details");
         thinkDetails.className = "mb-think-drawer";
@@ -3603,12 +3738,29 @@ __MODELBANK_THEME_CSS__
         };
       }
 
+      var SEND_ICON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+      var STOP_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
+
+      function setSendButtonMode(isStreaming) {
+        if (!sendBtn) return;
+        sendBtn.disabled = false;
+        sendBtn.classList.toggle("is-stopping", !!isStreaming);
+        sendBtn.innerHTML = isStreaming ? STOP_ICON_SVG : SEND_ICON_SVG;
+        sendBtn.title = isStreaming
+          ? (state.lang === "zh" ? "停止生成 / Stop" : "Stop generation")
+          : (state.lang === "zh" ? "发送 / Send" : "Send");
+      }
+
       async function sendChat(promptText) {
         var trimmed = String(promptText || "").trim();
         if ((!trimmed && !state.pendingImage) || state.streaming) return;
 
+        var runId = (state.chatRunSeq || 0) + 1;
+        state.chatRunSeq = runId;
+        var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        state.abortController = controller;
         state.streaming = true;
-        sendBtn.disabled = true;
+        setSendButtonMode(true);
 
         var attachedImg = state.pendingImage ? state.pendingImage.dataUri : null;
         var displayPrompt = trimmed || (state.lang === "zh" ? "请分析这张图片。" : "Please analyze this image.");
@@ -3619,9 +3771,17 @@ __MODELBANK_THEME_CSS__
           : displayPrompt;
         clearPendingImage();
 
+        var userTurnIndex = state.conversation.length;
         state.conversation.push({ role: "user", content: msgContent });
         updateContextCounter();
         var assistantCard = createAssistantCard(displayPrompt);
+
+        function rollbackUserTurn() {
+          if (state.chatRunSeq === runId && state.conversation.length > userTurnIndex) {
+            state.conversation.length = userTurnIndex;
+            updateContextCounter();
+          }
+        }
 
         var payload = {
           model: state.model || DEFAULT_MODEL,
@@ -3640,6 +3800,7 @@ __MODELBANK_THEME_CSS__
         var contentAcc = "";
         var toolCallsMap = {};
         var finalMeta = null;
+        var streamErrorMsg = "";
 
         function getToolCallsList() {
           return Object.keys(toolCallsMap)
@@ -3648,14 +3809,18 @@ __MODELBANK_THEME_CSS__
         }
 
         try {
-          var resp = await fetch("/v1/chat/completions", {
+          var fetchOpts = {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
-          });
+          };
+          if (controller) fetchOpts.signal = controller.signal;
+          var resp = await fetch("/v1/chat/completions", fetchOpts);
+          if (state.chatRunSeq !== runId) return;
           if (!resp.ok) {
             var errText = await resp.text();
             assistantCard.update("", "HTTP " + resp.status + ": " + errText, []);
+            rollbackUserTurn();
             return;
           }
           var reader = resp.body.getReader();
@@ -3665,6 +3830,10 @@ __MODELBANK_THEME_CSS__
           while (true) {
             var chunk = await reader.read();
             if (chunk.done) break;
+            if (state.chatRunSeq !== runId) {
+              try { await reader.cancel(); } catch (_e) {}
+              return;
+            }
             buf += decoder.decode(chunk.value, { stream: true });
             var lines = buf.split("\\n");
             buf = lines.pop() || "";
@@ -3675,6 +3844,11 @@ __MODELBANK_THEME_CSS__
               if (!dataStr || dataStr === "[DONE]") continue;
               try {
                 var parsed = JSON.parse(dataStr);
+                if (parsed.error) {
+                  streamErrorMsg = (parsed.error && parsed.error.message) || String(parsed.error);
+                  assistantCard.update(reasoningAcc, (contentAcc ? contentAcc + "\\n\\n" : "") + "Error: " + streamErrorMsg, getToolCallsList());
+                  continue;
+                }
                 if (parsed.modelbank_meta) finalMeta = parsed.modelbank_meta;
                 var choice = (parsed.choices && parsed.choices[0]) || null;
                 var delta = (choice && choice.delta) || {};
@@ -3697,6 +3871,11 @@ __MODELBANK_THEME_CSS__
               } catch (_ignore) {}
             }
           }
+          if (state.chatRunSeq !== runId) return;
+          if (streamErrorMsg && !contentAcc && !getToolCallsList().length) {
+            rollbackUserTurn();
+            return;
+          }
           if (!finalMeta) {
             finalMeta = {
               cache_hit: resp.headers.get("X-ModelBank-Cache-Hit") || "miss",
@@ -3709,11 +3888,28 @@ __MODELBANK_THEME_CSS__
           persistTurnToActiveThread(displayPrompt, attachedImg, reasoningAcc, contentAcc, finalMeta);
           updateContextCounter();
         } catch (err) {
-          assistantCard.update("", "Stream failed: " + err.message);
+          if (state.chatRunSeq !== runId) return;
+          if (err && err.name === "AbortError") {
+            if (contentAcc || reasoningAcc) {
+              state.conversation.push({ role: "assistant", content: contentAcc });
+              persistTurnToActiveThread(displayPrompt, attachedImg, reasoningAcc, contentAcc, finalMeta || { cache_hit: "stopped" });
+              assistantCard.finalize(finalMeta || { cache_hit: "stopped" });
+            } else {
+              rollbackUserTurn();
+              assistantCard.update("", state.lang === "zh" ? "_已停止生成_" : "_Generation stopped_", []);
+            }
+            showToast(state.lang === "zh" ? "已停止生成" : "Generation stopped");
+          } else {
+            rollbackUserTurn();
+            assistantCard.update("", "Stream failed: " + err.message);
+          }
         } finally {
-          state.streaming = false;
-          sendBtn.disabled = false;
-          refreshTelemetry();
+          if (state.chatRunSeq === runId) {
+            state.abortController = null;
+            state.streaming = false;
+            setSendButtonMode(false);
+            refreshTelemetry();
+          }
         }
       }
 
@@ -3774,20 +3970,23 @@ __MODELBANK_THEME_CSS__
         document.getElementById("hw-ramdisk-sub").textContent =
           formatBytes(ramCache.current_bytes || 0) + " / " + formatBytes(ramCache.effective_max_bytes || ramCache.max_bytes || 0);
 
-        var recBadge = document.getElementById("hw-rec-badge");
-        var recSub = document.getElementById("hw-rec-sub");
-        if (ssdGb >= 80 && ramFree >= 35) {
-          recBadge.textContent = state.lang === "zh" ? "推荐 Strata v3 / FP8" : "Strata v3 / FP8 Ready";
-          recBadge.className = "mb-badge mb-badge-emerald mb-badge-sans";
-          recSub.textContent = state.lang === "zh" ? "磁盘与内存充裕，可畅享四级流式或高并发部署" : "Abundant RAM & SSD headroom for 4-tier or vLLM";
-        } else if (ssdGb >= 25) {
-          recBadge.textContent = state.lang === "zh" ? "推荐 Dynamic 2.0 GGUF" : "Dynamic 2.0 GGUF Fit";
-          recBadge.className = "mb-badge mb-badge-cyan mb-badge-sans";
-          recSub.textContent = state.lang === "zh" ? "单机均衡体积，兼顾无损视觉与低占用" : "Balanced footprint with lossless Vision";
-        } else {
-          recBadge.textContent = state.lang === "zh" ? "紧凑模式 · Strata Compact" : "Compact · Strata v3";
-          recBadge.className = "mb-badge mb-badge-gold mb-badge-sans";
-          recSub.textContent = state.lang === "zh" ? "磁盘余量偏紧，已启用自动水位守护" : "Tight disk headroom · watermark guard active";
+        /* Update top recommendation badge only when /v1/modelbank/hardware hasn't already populated it */
+        if (!state.hardwarePlan) {
+          var recBadge = document.getElementById("hw-rec-badge");
+          var recSub = document.getElementById("hw-rec-sub");
+          if (ssdGb >= 80 && ramFree >= 35) {
+            recBadge.textContent = state.lang === "zh" ? "推荐 Strata v3 / FP8" : "Strata v3 / FP8 Ready";
+            recBadge.className = "mb-badge mb-badge-emerald mb-badge-sans";
+            recSub.textContent = state.lang === "zh" ? "磁盘与内存充裕，可畅享四级流式或高并发部署" : "Abundant RAM & SSD headroom for 4-tier or vLLM";
+          } else if (ssdGb >= 25) {
+            recBadge.textContent = state.lang === "zh" ? "推荐 Dynamic 2.0 GGUF" : "Dynamic 2.0 GGUF Fit";
+            recBadge.className = "mb-badge mb-badge-cyan mb-badge-sans";
+            recSub.textContent = state.lang === "zh" ? "单机均衡体积，兼顾无损视觉与低占用" : "Balanced footprint with lossless Vision";
+          } else {
+            recBadge.textContent = state.lang === "zh" ? "紧凑模式 · Strata Compact" : "Compact · Strata v3";
+            recBadge.className = "mb-badge mb-badge-gold mb-badge-sans";
+            recSub.textContent = state.lang === "zh" ? "磁盘余量偏紧，已启用自动水位守护" : "Tight disk headroom · watermark guard active";
+          }
         }
 
         /* View 3: 4-Tier Storage Visualizer, Watermarks & Pool */
@@ -3957,16 +4156,64 @@ __MODELBANK_THEME_CSS__
         });
       }
 
+      function renderDiscoveredModels(modelsData) {
+        var box = document.getElementById("discovered-models-list");
+        if (!box) return;
+        // Collect truly LIVE models discovered from healthy probed backends (never false-badge offline fallback!)
+        var backends = (state.lastBackends && Array.isArray(state.lastBackends.backends)) ? state.lastBackends.backends : [];
+        var liveSet = {};
+        var liveList = [];
+        backends.forEach(function (n) {
+          if (!n || !n.enabled || n.draining || n.circuit_state === "OPEN") return;
+          var probed = Array.isArray(n.discovered_models) ? n.discovered_models : [];
+          probed.forEach(function (mid) {
+            var clean = String(mid || "").trim();
+            if (clean && !liveSet[clean]) { liveSet[clean] = true; liveList.push(clean); }
+          });
+          if (n.model && Number(n.models_probed_at || 0) > 0) {
+            var mclean = String(n.model).trim();
+            if (mclean && !liveSet[mclean]) { liveSet[mclean] = true; liveList.push(mclean); }
+          }
+        });
+        if (!liveList.length) {
+          box.innerHTML = "";
+          return;
+        }
+        var staticBtns = document.querySelectorAll("#model-effort-popover > button[data-model-choice]");
+        var staticSet = {};
+        for (var s = 0; s < staticBtns.length; s++) {
+          var sm = staticBtns[s].getAttribute("data-model-choice") || "";
+          if (sm) staticSet[sm] = true;
+        }
+        var htmlRows = liveList.slice(0, 8).map(function (mid) {
+          if (staticSet[mid]) return "";
+          var label = shortModelLabel(mid);
+          var safeAttr = escapeHtml(mid);
+          var safeLabel = escapeHtml(label);
+          return '<button type="button" class="pop-item" data-model-choice="' + safeAttr + '">' +
+            '<span class="pop-item-left" style="font-family:var(--mb-font-mono);font-size:12px;">' + safeLabel + '</span>' +
+            '<span class="mb-badge mb-badge-emerald">LIVE</span></button>';
+        }).filter(Boolean);
+        box.innerHTML = htmlRows.join("");
+      }
+
       async function refreshTelemetry() {
         try {
           var results = await Promise.all([
             fetch("/v1/modelbank/status").then(function (r) { return r.json(); }),
             fetch("/v1/modelbank/backends").then(function (r) { return r.json(); }),
-            fetch("/v1/modelbank/experts").then(function (r) { return r.json(); })
+            fetch("/v1/modelbank/experts").then(function (r) { return r.json(); }),
+            fetch("/v1/models").then(function (r) { return r.json(); }).catch(function () { return { data: [] }; }),
+            fetch("/v1/modelbank/runtime/status").then(function (r) { return r.json(); }).catch(function () { return null; })
           ]);
           state.lastStatus = results[0] || {};
           state.lastBackends = results[1] || {};
           state.lastExperts = results[2] || {};
+          state.discoveredModels = (results[3] && Array.isArray(results[3].data)) ? results[3].data : [];
+          if (results[4] && results[4].runtime) {
+            renderRuntimeStatus(results[4].runtime);
+          }
+          renderDiscoveredModels(state.discoveredModels);
           renderTelemetryViews();
         } catch (_err) {
           var topDot = document.getElementById("top-health-dot");
@@ -4152,7 +4399,7 @@ __MODELBANK_THEME_CSS__
         closeAllPopovers();
       });
 
-      /* Multimodal Image Upload & Paste (<2.5 MB client guard) */
+      /* Multimodal Image Upload & Paste (<8 MB client guard) */
       function attachImageFile(file) {
         if (!file) return;
         if (file.size > MAX_IMAGE_BYTES) {
@@ -4230,16 +4477,30 @@ __MODELBANK_THEME_CSS__
         });
       }
 
-      /* Chat Form Submit & Auto-Resize */
+      /* Chat Form Submit, Stop Click & Auto-Resize */
+      sendBtn.addEventListener("click", function (ev) {
+        if (state.streaming) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.lastAbortAt = Date.now();
+          if (state.abortController) {
+            state.abortController.abort();
+          }
+        }
+      });
       chatInput.addEventListener("input", autoResizeTextarea);
       chatInput.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter" && !ev.shiftKey) {
           ev.preventDefault();
+          if (state.streaming) return;
           chatForm.dispatchEvent(new Event("submit"));
         }
       });
       chatForm.addEventListener("submit", function (ev) {
         ev.preventDefault();
+        if (state.streaming || (Date.now() - (state.lastAbortAt || 0) < 350)) {
+          return;
+        }
         var val = chatInput.value;
         chatInput.value = "";
         autoResizeTextarea();
@@ -4425,6 +4686,245 @@ __MODELBANK_THEME_CSS__
         }
       });
 
+      /* ==============================================================
+         Universal Hardware Auto-Detector & 1-Click Local Runtime Launcher
+         ============================================================== */
+      function fitBadgeMeta(fit) {
+        if (fit === "optimal") return { cls: "mb-badge-emerald", zh: "最佳推荐", en: "Optimal" };
+        if (fit === "good") return { cls: "mb-badge-cyan", zh: "流畅可跑", en: "Good Fit" };
+        if (fit === "tight") return { cls: "mb-badge-gold", zh: "紧凑可跑", en: "Tight" };
+        return { cls: "mb-badge-slate", zh: "需更高显存", en: "Higher VRAM" };
+      }
+
+      function renderHardwarePanel(hw, rt) {
+        if (!hw || !hw.profile) return;
+        state.hardwarePlan = hw;
+        var p = hw.profile;
+        var rec = hw.recommended || {};
+        var gpuEl = document.getElementById("hw-gpu-val");
+        var gpuSub = document.getElementById("hw-gpu-sub");
+        if (gpuEl) {
+          if (p.gpus && p.gpus.length > 0) {
+            gpuEl.textContent = Number(p.effective_vram_gb || 0).toFixed(0) + " GB · " + String(p.primary_accelerator || "").toUpperCase();
+            if (gpuSub) gpuSub.textContent = String(p.gpus[0].name || "") + (p.is_unified_memory ? " (Unified)" : "");
+          } else {
+            gpuEl.textContent = String(p.physical_cores || 4) + "C CPU";
+            if (gpuSub) gpuSub.textContent = String(p.cpu_brand || "CPU-Only") + " · " + Number(p.total_ram_gb || 0).toFixed(0) + " GB RAM";
+          }
+        }
+        var recBadge = document.getElementById("hw-rec-badge");
+        var recSub = document.getElementById("hw-rec-sub");
+        if (recBadge && rec.label) {
+          var fullRecLbl = String(state.lang === "zh" ? (rec.label_zh || rec.label) : rec.label);
+          var shortRecLbl = fullRecLbl.split("（")[0].split("(")[0].trim() || fullRecLbl;
+          recBadge.textContent = shortRecLbl;
+          recBadge.title = fullRecLbl;
+          recBadge.className = "mb-badge mb-badge-emerald mb-badge-sans";
+        }
+        if (recSub && rec.estimated_tok_s) {
+          recSub.textContent = String(rec.moe_offload_mode || "") + " · " + String(rec.estimated_tok_s);
+        }
+        var hl = document.getElementById("hw-headline");
+        if (hl) hl.textContent = state.lang === "zh" ? (hw.headline_zh || hw.headline || "") : (hw.headline || "");
+        var tipEl = document.getElementById("hw-tip-line");
+        var tips = state.lang === "zh" ? (hw.tuning_tips_zh || []) : (hw.tuning_tips || []);
+        if (tipEl && tips.length) tipEl.textContent = tips[0];
+
+        renderRuntimeStatus(rt);
+
+        var grid = document.getElementById("hw-tiers-grid");
+        if (!grid) return;
+        grid.textContent = "";
+        var tiers = hw.tiers || [];
+        tiers.forEach(function (tier) {
+          var card = document.createElement("div");
+          card.style.cssText = "border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--bg-surface-subtle);display:flex;flex-direction:column;gap:8px;";
+          if (tier.recommended) card.style.borderColor = "var(--accent-primary)";
+
+          var head = document.createElement("div");
+          head.style.cssText = "display:flex;align-items:flex-start;justify-content:space-between;gap:8px;";
+          var title = document.createElement("div");
+          title.style.cssText = "font-size:13.5px;font-weight:700;color:var(--text-primary);";
+          title.textContent = state.lang === "zh" ? (tier.label_zh || tier.label) : tier.label;
+          var fm = fitBadgeMeta(tier.fit);
+          var badge = document.createElement("span");
+          badge.className = "mb-badge mb-badge-sans " + fm.cls;
+          badge.style.cssText = "flex-shrink:0;white-space:nowrap;";
+          badge.textContent = state.lang === "zh" ? fm.zh : fm.en;
+          head.appendChild(title);
+          head.appendChild(badge);
+          card.appendChild(head);
+
+          var reason = document.createElement("div");
+          reason.style.cssText = "font-size:12px;color:var(--text-muted);line-height:1.5;";
+          reason.textContent = state.lang === "zh" ? (tier.fit_reason_zh || tier.fit_reason) : tier.fit_reason;
+          card.appendChild(reason);
+
+          var pills = document.createElement("div");
+          pills.className = "spec-pills";
+          [tier.engine, tier.disk_gb + " GB", tier.estimated_tok_s, "ctx " + Math.round((tier.context_length || 0) / 1024) + "K"].forEach(function (txt) {
+            var sp = document.createElement("span");
+            sp.className = "mb-badge mb-badge-slate";
+            sp.textContent = txt;
+            pills.appendChild(sp);
+          });
+          card.appendChild(pills);
+
+          var cmdBox = document.createElement("div");
+          cmdBox.className = "cmd-box";
+          var code = document.createElement("code");
+          code.className = "cmd-code";
+          code.textContent = tier.command_str || "";
+          cmdBox.appendChild(code);
+          card.appendChild(cmdBox);
+
+          var actions = document.createElement("div");
+          actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;";
+          var copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "mb-btn mb-btn-ghost mb-btn-sm";
+          copyBtn.textContent = t("copy_btn");
+          copyBtn.addEventListener("click", function () {
+            copyText(tier.command_str || "");
+          });
+          var runBtn = document.createElement("button");
+          runBtn.type = "button";
+          runBtn.className = (tier.recommended ? "mb-btn mb-btn-primary mb-btn-sm" : "mb-btn mb-btn-ghost mb-btn-sm") + " rt-tier-launch-btn";
+          runBtn.textContent = state.lang === "zh" ? "⚡ 启动此档" : "⚡ Launch";
+          runBtn.disabled = tier.fit === "incompatible" || !!state.rtStarting;
+          runBtn.addEventListener("click", function () { launchManagedTier(tier.tier_id); });
+          actions.appendChild(copyBtn);
+          actions.appendChild(runBtn);
+          card.appendChild(actions);
+
+          grid.appendChild(card);
+        });
+      }
+
+      function renderRuntimeStatus(rt) {
+        if (rt) state.lastRuntime = rt;
+        var pill = document.getElementById("rt-status-pill");
+        var stopBtn = document.getElementById("rt-stop-btn");
+        var msg = document.getElementById("rt-feedback-msg");
+        if (!pill || !rt) return;
+        if (rt.running) {
+          pill.textContent = rt.ready ? ("LIVE · " + (rt.tier_id || "local")) : ("Starting · PID " + (rt.pid || "bg"));
+          pill.className = "mb-badge " + (rt.ready ? "mb-badge-emerald" : "mb-badge-gold");
+          if (stopBtn) stopBtn.style.display = "inline-flex";
+        } else if (rt.exit_code != null && rt.exit_code !== 0) {
+          pill.textContent = "Exited (" + rt.exit_code + ")";
+          pill.className = "mb-badge mb-badge-rose";
+          if (stopBtn) stopBtn.style.display = "none";
+          if (msg) {
+            var tail = Array.isArray(rt.logs_tail) && rt.logs_tail.length ? rt.logs_tail[rt.logs_tail.length - 1] : "";
+            msg.textContent = rt.last_error || tail || ("Runtime exited with code " + rt.exit_code);
+            msg.style.color = "var(--mb-rose)";
+          }
+        } else {
+          pill.textContent = "Idle";
+          pill.className = "mb-badge mb-badge-slate";
+          if (stopBtn) stopBtn.style.display = "none";
+        }
+      }
+
+      function setLaunchButtonsBusy(busy) {
+        state.rtStarting = !!busy;
+        var autoBtn = document.getElementById("rt-launch-auto-btn");
+        if (autoBtn) autoBtn.disabled = !!busy;
+        var btns = document.querySelectorAll(".rt-tier-launch-btn");
+        for (var i = 0; i < btns.length; i++) {
+          if (busy) btns[i].disabled = true;
+        }
+        if (!busy && state.hardwarePlan) {
+          renderHardwarePanel(state.hardwarePlan, state.lastRuntime);
+        }
+      }
+
+      async function refreshHardware(force) {
+        try {
+          var url = "/v1/modelbank/hardware" + (force ? "?refresh=1" : "");
+          var r = await fetch(url, { headers: buildApiHeaders(false) });
+          if (!r.ok) return;
+          var data = await r.json();
+          renderHardwarePanel(data.hardware, data.runtime);
+        } catch (_e) {}
+      }
+
+      async function launchManagedTier(tierId) {
+        if (state.rtStarting) return;
+        setLaunchButtonsBusy(true);
+        var msg = document.getElementById("rt-feedback-msg");
+        var mp = document.getElementById("rt-model-path-input");
+        if (msg) {
+          msg.textContent = state.lang === "zh" ? "正在按本机硬件最优参数启动…" : "Starting with hardware-tuned flags…";
+          msg.style.color = "var(--text-muted)";
+        }
+        try {
+          var resp = await fetch("/v1/modelbank/runtime/start", {
+            method: "POST",
+            headers: buildApiHeaders(true),
+            body: JSON.stringify({
+              tier_id: tierId || "auto",
+              model_path: mp ? mp.value.trim() : "",
+            }),
+          });
+          var data = await resp.json();
+          if (handleUnauthorized(resp.status)) {
+            if (msg) { msg.textContent = t("admin_key_required"); msg.style.color = "var(--mb-rose)"; }
+            return;
+          }
+          if (resp.ok) {
+            renderRuntimeStatus(data.runtime);
+            if (msg) {
+              msg.textContent = (state.lang === "zh" ? "已启动本地引擎 -> " : "Local engine starting -> ") + (data.runtime && data.runtime.backend_url || "");
+              msg.style.color = "var(--accent-primary)";
+            }
+            showToast(state.lang === "zh" ? "本地引擎已启动 ✓" : "Local engine started ✓");
+            refreshTelemetry();
+          } else {
+            var errTxt = (data.error && data.error.message) || String(resp.status);
+            if (msg) { msg.textContent = errTxt; msg.style.color = "var(--mb-rose)"; }
+          }
+        } catch (err) {
+          if (msg) { msg.textContent = "Error: " + err.message; msg.style.color = "var(--mb-rose)"; }
+        } finally {
+          setLaunchButtonsBusy(false);
+        }
+      }
+
+      async function stopManagedRuntime() {
+        var msg = document.getElementById("rt-feedback-msg");
+        try {
+          var resp = await fetch("/v1/modelbank/runtime/stop", {
+            method: "POST",
+            headers: buildApiHeaders(true),
+            body: "{}",
+          });
+          var data = await resp.json();
+          if (handleUnauthorized(resp.status)) {
+            if (msg) { msg.textContent = t("admin_key_required"); msg.style.color = "var(--mb-rose)"; }
+            return;
+          }
+          if (resp.ok) {
+            renderRuntimeStatus(data.runtime);
+            if (msg) { msg.textContent = state.lang === "zh" ? "本地引擎已安全停止" : "Local engine stopped"; msg.style.color = "var(--text-muted)"; }
+            showToast(state.lang === "zh" ? "已停止本地引擎" : "Local engine stopped");
+            refreshTelemetry();
+          } else {
+            if (msg) { msg.textContent = (data.error && data.error.message) || String(resp.status); msg.style.color = "var(--mb-rose)"; }
+          }
+        } catch (err) {
+          if (msg) { msg.textContent = "Error: " + err.message; msg.style.color = "var(--mb-rose)"; }
+        }
+      }
+
+      var hwRefreshBtn = document.getElementById("hw-refresh-btn");
+      if (hwRefreshBtn) hwRefreshBtn.addEventListener("click", function () { refreshHardware(true); });
+      var rtLaunchAutoBtn = document.getElementById("rt-launch-auto-btn");
+      if (rtLaunchAutoBtn) rtLaunchAutoBtn.addEventListener("click", function () { launchManagedTier("auto"); });
+      var rtStopBtn = document.getElementById("rt-stop-btn");
+      if (rtStopBtn) rtStopBtn.addEventListener("click", stopManagedRuntime);
+
       /* Boot: Honor ?view=...&theme=...&lang=... URL params first */
       (function boot() {
         loadThreads();
@@ -4448,6 +4948,7 @@ __MODELBANK_THEME_CSS__
         setView(VALID_VIEWS.indexOf(qView) !== -1 ? qView : "chat", true);
         updateContextCounter();
         refreshTelemetry();
+        refreshHardware(false);
         setInterval(refreshTelemetry, 4000);
       })();
     })();
@@ -4459,7 +4960,7 @@ __MODELBANK_THEME_CSS__
 
 def render_control_plane_html(
     default_model: str = "ModelBank/ModelBank-MB1-Ultra",
-    version: str = "1.0.3",
+    version: str = "1.0.4",
 ) -> str:
     """Render the complete zero-dependency single-file ModelBank Studio Web UI."""
     safe_model = html.escape(default_model, quote=True)

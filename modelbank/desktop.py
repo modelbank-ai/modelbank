@@ -596,17 +596,24 @@ def launch_desktop(
     height: int = DEFAULT_WINDOW_HEIGHT,
     log_path: Optional[Path] = None,
     profile_dir: Optional[Path] = None,
+    allow_reuse: bool = True,
 ) -> int:
     """Launch ModelBank Studio desktop experience cleanly across macOS, Windows, and Linux."""
     ensure_safe_stdio()
     log_file = log_path or get_default_log_path()
     prof_dir = profile_dir or get_default_profile_dir()
 
-    chosen_port, reused = resolve_desktop_port(
-        host=host,
-        preferred_port=port,
-        max_port=max_port,
-    )
+    if allow_reuse:
+        chosen_port, reused = resolve_desktop_port(
+            host=host,
+            preferred_port=port,
+            max_port=max_port,
+        )
+    else:
+        chosen_port, reused = (
+            find_available_port(host=host, start_port=port, max_port=max_port),
+            False,
+        )
     url = build_base_url(host, chosen_port)
 
     if reused:

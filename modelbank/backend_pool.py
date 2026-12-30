@@ -38,6 +38,8 @@ class BackendNode:
     total_errors: int = 0
     last_error: Optional[str] = None
     added_at: float = field(default_factory=time.time)
+    discovered_models: List[str] = field(default_factory=list)
+    models_probed_at: float = 0.0
     _half_open_probe_active: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -76,6 +78,35 @@ class BackendNode:
             return "HALF_OPEN"
         return self.circuit_state
 
+    def resolve_model_for_request(self, requested_model: str) -> Tuple[str, bool]:
+        """Resolve upstream model ID: explicit node.model > discovered match > requested."""
+        req = str(requested_model or "").strip()
+        if self.model:
+            return self.model, (self.model != req)
+        if not self.discovered_models:
+            return req, False
+        if req in self.discovered_models:
+            return req, False
+        req_low = req.lower()
+        req_clean = req_low.rstrip("/")
+        req_tail = req_clean.rsplit("/", 1)[-1] if req_clean else ""
+        for cand in self.discovered_models:
+            cand_low = cand.lower()
+            if cand_low == req_low or (req_clean and cand_low.rstrip("/") == req_clean):
+                return cand, (cand != req)
+        if req_tail:
+            for cand in self.discovered_models:
+                cand_clean = cand.lower().rstrip("/")
+                cand_tail = cand_clean.rsplit("/", 1)[-1] if cand_clean else ""
+                if cand_tail and cand_tail == req_tail:
+                    return cand, (cand != req)
+            for cand in self.discovered_models:
+                cand_clean = cand.lower().rstrip("/")
+                if req_clean and (req_clean in cand_clean or cand_clean in req_clean or req_tail in cand_clean):
+                    return cand, (cand != req)
+        fallback = self.discovered_models[0]
+        return fallback, (fallback != req)
+
     def to_dict(self, recovery_timeout_s: float = 15.0) -> Dict[str, Any]:
         return {
             "node_id": self.node_id,
@@ -93,6 +124,8 @@ class BackendNode:
             "total_errors": self.total_errors,
             "last_error": self.last_error,
             "added_at": self.added_at,
+            "discovered_models": list(self.discovered_models),
+            "models_probed_at": self.models_probed_at,
         }
 
 

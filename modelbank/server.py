@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import contextvars
 import copy
 import hashlib
 import hmac
@@ -16,11 +18,17 @@ import ssl
 import time
 import urllib.parse
 from http import HTTPStatus
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from .backend_pool import BackendNode, HotPlugBackendPool
-from .collaborator import CollaborationReport, MultiExpertCollaborator
+from .collaborator import (
+    CollaborationReport,
+    MultiExpertCollaborator,
+    _has_multimodal_content,
+    classify_task_profile,
+)
 from .config import (
+    _BLOCKED_METADATA_HOSTS,
     VALID_COLLABORATION_MODES,
     ModelBankConfig,
     _check_ip_allowed,
@@ -35,24 +43,74 @@ from .evolve_loop import (
 )
 from .omni_experts import ExpertSpec, OmniExpertCoordinator
 from .ram_cache import RamDiskHotCache
+from .runtime_manager import ManagedRuntimeManager
 from .storage import DiskEvolveStore, normalize_text
-from .tool_guard import _fenced_code_spans, _in_spans, normalize_and_guard_tool_calls
+from .tool_guard import (
+    _excluded_spans,
+    _in_spans,
+    normalize_and_guard_tool_calls,
+    strip_think_spans,
+)
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
-MAX_REQ_BYTES = 4 * 1024 * 1024
+MAX_REQ_BYTES = 32 * 1024 * 1024
 MAX_RESP_BYTES = 16 * 1024 * 1024
+MAX_SSE_RESP_BYTES = 64 * 1024 * 1024
 MAX_HEADER_COUNT = 100
 MAX_HEADER_BYTES = 65536
-HTTP_READ_TIMEOUT_S = 15.0
+HTTP_READ_TIMEOUT_S = 30.0
+MODEL_PROBE_TTL_S = 60.0
+MODEL_PROBE_TIMEOUT_S = 2.5
 _MAX_KB_BATCH_SIZE = 500
 _EXPERIENCE_DELIMITER_RE = re.compile(
     r"</?(?:verified_experience_memory|untrusted_web_evidence)[^>]*>",
     re.IGNORECASE,
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_STANDARD_EFFORTS = frozenset({"low", "high"})
+_EFFORT_TO_TIER = {
+    "off": "off",
+    "none": "off",
+    "low": "low",
+    "minimal": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+}
+_MODEL_NOT_FOUND_RE = re.compile(
+    r"model.{0,24}(?:not\s+found|does\s+not\s+exist|unknown|invalid)",
+    re.IGNORECASE,
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{8,}|hf_[A-Za-z0-9]{8,})",
+    re.IGNORECASE,
+)
+_SVG_BLOCK_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.IGNORECASE)
+_SVG_DANGEROUS_BLOCKS_RE = re.compile(
+    r"<(?:script|foreignObject|iframe|object|embed)\b[\s\S]*?</(?:script|foreignObject|iframe|object|embed)\s*>",
+    re.IGNORECASE,
+)
+_SVG_DANGEROUS_SELF_RE = re.compile(
+    r"<(?:script|foreignObject|iframe|object|embed)\b[^>]*/?>",
+    re.IGNORECASE,
+)
+_SVG_EVENT_ATTR_RE = re.compile(
+    r"""\s+on[a-z0-9_]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    re.IGNORECASE,
+)
+_SVG_BAD_URI_RE = re.compile(
+    r"""(\s+(?:xlink:)?href\s*=\s*)(?:"\s*(?:javascript|vbscript|data\s*:\s*text/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text/html)[^']*')""",
+    re.IGNORECASE,
+)
+_HTML_DOC_RE = re.compile(r"<!DOCTYPE\s+html\b[\s\S]*?</html>|<html\b[\s\S]*?</html>", re.IGNORECASE)
+_PY_FENCE_RE = re.compile(r"```(?:python|py)\s*\n([\s\S]*?)```", re.IGNORECASE)
+
+
+class _ClientDisconnectError(Exception):
+    """Raised exclusively when writing to the downstream client socket fails."""
 
 
 class _PayloadTooLargeError(Exception):
@@ -77,10 +135,136 @@ _JSON_TOOL_CALL_RE = re.compile(
 )
 
 
+def _sanitize_upstream_error(raw_data: Any, status_code: int) -> str:
+    """Extract, sanitize, redact secrets, and truncate upstream 4xx error messages (<=240 chars)."""
+    msg = ""
+    if isinstance(raw_data, dict):
+        err_obj = raw_data.get("error")
+        if isinstance(err_obj, dict) and err_obj.get("message"):
+            msg = str(err_obj["message"])
+        elif err_obj and isinstance(err_obj, str):
+            msg = err_obj
+        elif raw_data.get("message"):
+            msg = str(raw_data["message"])
+        elif raw_data.get("detail"):
+            msg = str(raw_data["detail"])
+    elif isinstance(raw_data, str):
+        msg = raw_data
+    clean = "".join(ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else " " for ch in msg)
+    clean = " ".join(clean.split())
+    clean = _SECRET_TOKEN_RE.sub("[REDACTED]", clean)
+    if len(clean) > 240:
+        clean = clean[:237] + "..."
+    if clean:
+        return f"Backend client error HTTP {status_code}: {clean}"
+    return f"Backend client error HTTP {status_code}"
+
+
+def _apply_reasoning_effort(
+    backend_payload: Dict[str, Any],
+    explicit_effort: Optional[Any],
+    bandit_effort: Optional[Any],
+    backend_type: str = "custom",
+) -> str:
+    """Resolve 4-tier reasoning_effort into chat_template_kwargs while stripping invalid/conflicting top-level values."""
+    _ = backend_type  # Reserved for future per-engine overrides
+    raw_ctk = backend_payload.get("chat_template_kwargs")
+    ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+
+    top_explicit = ""
+    if explicit_effort is not None and str(explicit_effort).strip() != "":
+        top_explicit = str(explicit_effort).strip().lower()
+
+    ctk_explicit = ""
+    if ctk.get("reasoning_effort") is not None and str(ctk.get("reasoning_effort")).strip() != "":
+        ctk_explicit = str(ctk["reasoning_effort"]).strip().lower()
+
+    bandit_raw = str(bandit_effort or "").strip().lower()
+
+    top_tier = _EFFORT_TO_TIER.get(top_explicit, "")
+    ctk_tier = _EFFORT_TO_TIER.get(ctk_explicit, "")
+    bandit_tier = _EFFORT_TO_TIER.get(bandit_raw, "")
+    tier = top_tier or ctk_tier or bandit_tier
+
+    if tier:
+        ctk["reasoning_effort"] = tier
+        backend_payload["chat_template_kwargs"] = ctk
+    else:
+        ctk.pop("reasoning_effort", None)
+        if ctk:
+            backend_payload["chat_template_kwargs"] = ctk
+        else:
+            backend_payload.pop("chat_template_kwargs", None)
+
+    # Never emit invalid or conflicting top-level values ("off", "xhigh", "medium", "none", or bandit hints).
+    # Keep top-level reasoning_effort ONLY when caller explicitly sent a matching value ("low" or "high").
+    if top_explicit in _STANDARD_EFFORTS:
+        backend_payload["reasoning_effort"] = top_explicit
+    else:
+        backend_payload.pop("reasoning_effort", None)
+
+    return tier
+
+
+def _sanitize_svg_artifact(svg: str) -> str:
+    """Strip active script/XSS payloads from synthesized vector SVG markup."""
+    cleaned = _SVG_DANGEROUS_BLOCKS_RE.sub("", svg)
+    cleaned = _SVG_DANGEROUS_SELF_RE.sub("", cleaned)
+    cleaned = _SVG_EVENT_ATTR_RE.sub("", cleaned)
+    cleaned = _SVG_BAD_URI_RE.sub(r'\1"#blocked"', cleaned)
+    return cleaned.strip()
+
+
+def _extract_svg_artifact(text: str) -> Optional[str]:
+    clean = strip_think_spans(text or "")
+    m = _SVG_BLOCK_RE.search(clean)
+    if not m:
+        return None
+    sanitized = _sanitize_svg_artifact(m.group(0))
+    return sanitized if sanitized.lower().startswith("<svg") and "</svg>" in sanitized.lower() else None
+
+
+def _extract_video_artifact(text: str) -> Tuple[Optional[str], str]:
+    src = strip_think_spans(text or "")
+    hm = _HTML_DOC_RE.search(src)
+    if hm:
+        return hm.group(0).strip(), "html_animation"
+    pm = _PY_FENCE_RE.search(src)
+    if pm:
+        return pm.group(1).strip(), "script"
+    sm = _SVG_BLOCK_RE.search(src)
+    if sm:
+        sanitized = _sanitize_svg_artifact(sm.group(0))
+        if sanitized:
+            return sanitized, "html_animation"
+    return None, ""
+
+
+def _split_safe_sse_content_for_tags(buf: str) -> Tuple[str, str]:
+    """Split pending SSE content into (safe_to_emit_now, held_tail) to hold back <tool_call> tags.
+
+    Normal prose and non-tool XML/HTML tags (e.g. <div>, <svg>) flush with 0 ms delay.
+    Any partial prefix of '<tool_call>' or an open/complete '<tool_call>...' block stays held
+    until end-of-round so tool_guard & internal web_search interception run BEFORE client emission.
+    """
+    if not buf:
+        return "", ""
+    low = buf.lower()
+    tc_idx = low.find("<tool_call>")
+    if tc_idx != -1:
+        return buf[:tc_idx], buf[tc_idx:]
+    lt_idx = low.rfind("<")
+    if lt_idx != -1:
+        tail = low[lt_idx:]
+        if "<tool_call>".startswith(tail):
+            return buf[:lt_idx], buf[lt_idx:]
+    return buf, ""
+
+
 def _extract_web_search_call(
     message: Dict[str, Any],
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Detect structured or XML web_search tool calls (ignoring fenced code blocks).
+    """Detect structured or XML web_search tool calls (ignoring fenced code blocks and <think> spans).
 
     Returns (query, tool_call_id).
     """
@@ -109,9 +293,9 @@ def _extract_web_search_call(
     if "<tool_call>" not in content.lower():
         return None, None
 
-    code_spans = _fenced_code_spans(content)
+    excluded = _excluded_spans(content)
     for m in _XML_WEB_SEARCH_RE.finditer(content):
-        if _in_spans(m.start(), code_spans):
+        if _in_spans(m.start(), excluded):
             continue
         inner = m.group(1)
         params = {
@@ -122,7 +306,7 @@ def _extract_web_search_call(
             return q, None
 
     for jm in _JSON_TOOL_CALL_RE.finditer(content):
-        if _in_spans(jm.start(), code_spans):
+        if _in_spans(jm.start(), excluded):
             continue
         try:
             obj = json.loads(jm.group(1))
@@ -281,149 +465,203 @@ def _parse_int(raw: Any, field_name: str, default: int = 0) -> int:
         raise ValueError(f"'{field_name}' must be an integer") from exc
 
 
-async def async_http_post_json(
+async def _open_pinned_http_connection(
     url: str,
-    payload: Dict[str, Any],
-    headers: Optional[Dict[str, str]] = None,
-    timeout_s: float = 120.0,
-    max_resp_bytes: int = MAX_RESP_BYTES,
     allow_private: bool = True,
-) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client with DNS-rebinding pinning, CRLF, IPv6, and byte-cap safety."""
+) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, str, int, str]:
+    """Validate URL, resolve DNS once, block SSRF/IPv6-transition IPs, and open DNS-pinned TCP/TLS stream."""
     if has_control_chars(url):
         raise ValueError("Outbound URL must not contain CR/LF or control characters")
     parsed = urllib.parse.urlparse(url)
-    scheme = (parsed.scheme or "http").lower()
+    scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported outbound scheme: {scheme!r}")
-    host = (parsed.hostname or "127.0.0.1").strip()
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Outbound URL hostname must be non-empty")
     port = parsed.port or (443 if scheme == "https" else 80)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
     if has_control_chars(host) or has_control_chars(path):
         raise ValueError("Outbound host/path must not contain control characters")
+    if host.lower().rstrip(".") in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Outbound URL host {host!r} is blocked (cloud metadata endpoint)")
 
-    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req_headers = {
-        "Host": format_host_header(host, port),
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Content-Length": str(len(body_bytes)),
-        "Connection": "close",
-    }
-    if headers:
-        for hk, hv in headers.items():
+    loop = asyncio.get_running_loop()
+    connect_candidates: List[str] = []
+    is_literal_ip = False
+    try:
+        lit_ip = ipaddress.ip_address(host.rstrip("."))
+        is_literal_ip = True
+        _check_ip_allowed(lit_ip, allow_private=allow_private)
+        connect_candidates.append(str(lit_ip))
+    except ValueError as exc:
+        if "Outbound URL target IP" in str(exc):
+            raise
+
+    if not is_literal_ip:
+        clean_host = host.rstrip(".")
+        if not clean_host:
+            raise ValueError("Outbound hostname must be non-empty")
+        infos = await loop.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+        if not infos:
+            raise ValueError(f"Cannot resolve outbound hostname {clean_host!r}")
+        seen_ips: Set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(ip_str)
+            except ValueError:
+                continue
+            _check_ip_allowed(resolved_ip, allow_private=allow_private)
+            canon = str(resolved_ip)
+            if canon not in seen_ips:
+                seen_ips.add(canon)
+                connect_candidates.append(canon)
+        if not connect_candidates:
+            raise ValueError(f"No valid IP addresses resolved for {clean_host!r}")
+
+    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    conn_kwargs: Dict[str, Any] = {"ssl": ssl_ctx, "limit": MAX_HEADER_BYTES}
+    if ssl_ctx is not None:
+        conn_kwargs["server_hostname"] = host
+
+    reader: Optional[asyncio.StreamReader] = None
+    writer: Optional[asyncio.StreamWriter] = None
+    last_conn_err: Optional[OSError] = None
+    for target_ip in connect_candidates:
+        try:
+            reader, writer = await asyncio.open_connection(target_ip, port, **conn_kwargs)
+            break
+        except OSError as exc:
+            last_conn_err = exc
+    if reader is None or writer is None:
+        raise last_conn_err or ConnectionError(f"Failed to connect to {host}:{port}")
+
+    return reader, writer, host, port, path
+
+
+def _build_outbound_headers(
+    host: str,
+    port: int,
+    base_headers: Dict[str, str],
+    extra_headers: Optional[Dict[str, str]],
+) -> Dict[str, str]:
+    req_headers = {"Host": format_host_header(host, port), **base_headers}
+    if extra_headers:
+        for hk, hv in extra_headers.items():
             sk = str(hk)
             sv = str(hv)
             if has_control_chars(sk) or has_control_chars(sv) or ":" in sk or " " in sk:
                 raise ValueError(f"Invalid outbound HTTP header: {sk!r}")
             req_headers[sk] = sv
+    return req_headers
 
-    header_lines = [f"POST {path} HTTP/1.1"] + [
-        f"{k}: {v}" for k, v in req_headers.items()
-    ]
-    raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+
+async def _read_http_response_head(
+    reader: asyncio.StreamReader,
+) -> Tuple[int, Dict[str, str]]:
+    status_line = await reader.readline()
+    if not status_line:
+        raise ConnectionError("Empty HTTP response from backend")
+    parts = status_line.decode("latin-1").strip().split(" ", 2)
+    status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+
+    resp_headers: Dict[str, str] = {}
+    header_count = 0
+    header_bytes = 0
+    while True:
+        hline = await reader.readline()
+        if not hline or hline in (b"\r\n", b"\n"):
+            break
+        header_count += 1
+        header_bytes += len(hline)
+        if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
+            raise ValueError("Upstream HTTP response headers exceed safety limits")
+        decoded = hline.decode("latin-1").strip()
+        if ":" in decoded:
+            k, v = decoded.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    return status_code, resp_headers
+
+
+async def _read_http_body_bytes(
+    reader: asyncio.StreamReader,
+    resp_headers: Dict[str, str],
+    max_resp_bytes: int,
+) -> bytes:
+    te = resp_headers.get("transfer-encoding", "").lower()
+    if "chunked" in te:
+        return await _read_chunked_body(reader, max_bytes=max_resp_bytes)
+    if "content-length" in resp_headers:
+        cl_str = resp_headers["content-length"].strip()
+        if not (cl_str.isascii() and cl_str.isdigit()):
+            raise ValueError("Invalid upstream Content-Length")
+        cl = int(cl_str)
+        if cl > max_resp_bytes:
+            raise _PayloadTooLargeError(f"Upstream response exceeds {max_resp_bytes} bytes")
+        return await reader.readexactly(cl) if cl > 0 else b""
+    return await _read_bounded_eof(reader, max_bytes=max_resp_bytes)
+
+
+def _validate_url_and_build_headers(
+    url: str,
+    base_headers: Dict[str, str],
+    extra_headers: Optional[Dict[str, str]],
+) -> Tuple[str, int, str, Dict[str, str]]:
+    """Validate URL + outbound headers (CRLF/control chars) BEFORE opening any TCP socket."""
+    if has_control_chars(url):
+        raise ValueError("Outbound URL must not contain CR/LF or control characters")
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported outbound scheme: {scheme!r}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("Outbound URL hostname must be non-empty")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    if has_control_chars(host) or has_control_chars(path):
+        raise ValueError("Outbound host/path must not contain control characters")
+    if host.lower().rstrip(".") in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Outbound URL host {host!r} is blocked (cloud metadata endpoint)")
+    req_headers = _build_outbound_headers(host, port, base_headers, extra_headers)
+    return host, port, path, req_headers
+
+
+async def async_http_get_json(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout_s: float = MODEL_PROBE_TIMEOUT_S,
+    max_resp_bytes: int = MAX_RESP_BYTES,
+    allow_private: bool = True,
+) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+    """Pure-stdlib non-blocking asyncio HTTP/1.1 GET JSON client with DNS-rebinding pinning and SSRF safety."""
+    _h, _p, _path, req_headers = _validate_url_and_build_headers(
+        url, {"Accept": "application/json", "Connection": "close"}, headers
+    )
 
     async def _exchange() -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-        # Resolve DNS once, validate EVERY returned IP against SSRF/IPv6-transition rules, and pin connect target
-        loop = asyncio.get_running_loop()
-        connect_candidates: List[str] = []
-        is_literal_ip = False
+        reader, writer, _host, _port, path = await _open_pinned_http_connection(
+            url, allow_private=allow_private
+        )
         try:
-            lit_ip = ipaddress.ip_address(host.rstrip("."))
-            is_literal_ip = True
-            _check_ip_allowed(lit_ip, allow_private=allow_private)
-            connect_candidates.append(str(lit_ip))
-        except ValueError as exc:
-            if "Outbound URL target IP" in str(exc):
-                raise
-
-        if not is_literal_ip:
-            clean_host = host.rstrip(".")
-            if not clean_host:
-                raise ValueError("Outbound hostname must be non-empty")
-            infos = await loop.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
-            if not infos:
-                raise ValueError(f"Cannot resolve outbound hostname {clean_host!r}")
-            seen_ips: Set[str] = set()
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
-                ip_str = str(sockaddr[0]).split("%", 1)[0]
-                try:
-                    resolved_ip = ipaddress.ip_address(ip_str)
-                except ValueError:
-                    continue
-                _check_ip_allowed(resolved_ip, allow_private=allow_private)
-                canon = str(resolved_ip)
-                if canon not in seen_ips:
-                    seen_ips.add(canon)
-                    connect_candidates.append(canon)
-            if not connect_candidates:
-                raise ValueError(f"No valid IP addresses resolved for {clean_host!r}")
-
-        ssl_ctx = ssl.create_default_context() if scheme == "https" else None
-        conn_kwargs: Dict[str, Any] = {"ssl": ssl_ctx, "limit": MAX_HEADER_BYTES}
-        if ssl_ctx is not None:
-            conn_kwargs["server_hostname"] = host
-
-        reader: Optional[asyncio.StreamReader] = None
-        writer: Optional[asyncio.StreamWriter] = None
-        last_conn_err: Optional[OSError] = None
-        for target_ip in connect_candidates:
-            try:
-                reader, writer = await asyncio.open_connection(target_ip, port, **conn_kwargs)
-                break
-            except OSError as exc:
-                last_conn_err = exc
-        if reader is None or writer is None:
-            raise last_conn_err or ConnectionError(f"Failed to connect to {host}:{port}")
-
-        try:
-            writer.write(raw_req)
+            header_lines = [f"GET {path} HTTP/1.1"] + [
+                f"{k}: {v}" for k, v in req_headers.items()
+            ]
+            writer.write(("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8"))
             await writer.drain()
-
-            status_line = await reader.readline()
-            if not status_line:
-                raise ConnectionError("Empty HTTP response from backend")
-            parts = status_line.decode("latin-1").strip().split(" ", 2)
-            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
-
-            resp_headers: Dict[str, str] = {}
-            header_count = 0
-            header_bytes = 0
-            while True:
-                hline = await reader.readline()
-                if not hline or hline in (b"\r\n", b"\n"):
-                    break
-                header_count += 1
-                header_bytes += len(hline)
-                if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
-                    raise ValueError("Upstream HTTP response headers exceed safety limits")
-                decoded = hline.decode("latin-1").strip()
-                if ":" in decoded:
-                    k, v = decoded.split(":", 1)
-                    resp_headers[k.strip().lower()] = v.strip()
-
-            te = resp_headers.get("transfer-encoding", "").lower()
-            if "chunked" in te:
-                resp_body = await _read_chunked_body(reader, max_bytes=max_resp_bytes)
-            elif "content-length" in resp_headers:
-                cl_str = resp_headers["content-length"].strip()
-                if not (cl_str.isascii() and cl_str.isdigit()):
-                    raise ValueError("Invalid upstream Content-Length")
-                cl = int(cl_str)
-                if cl > max_resp_bytes:
-                    raise _PayloadTooLargeError(f"Upstream response exceeds {max_resp_bytes} bytes")
-                resp_body = await reader.readexactly(cl) if cl > 0 else b""
-            else:
-                resp_body = await _read_bounded_eof(reader, max_bytes=max_resp_bytes)
-
+            status_code, resp_headers = await _read_http_response_head(reader)
+            resp_body = await _read_http_body_bytes(reader, resp_headers, max_resp_bytes)
             text = resp_body.decode("utf-8", errors="replace").strip()
             data = json.loads(text) if text else {}
-            return status_code, resp_headers, data
+            return status_code, resp_headers, (data if isinstance(data, dict) else {"data": data})
         finally:
             writer.close()
             try:
@@ -432,6 +670,323 @@ async def async_http_post_json(
                 pass
 
     return await asyncio.wait_for(_exchange(), timeout=timeout_s)
+
+
+async def async_http_post_json(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout_s: float = 300.0,
+    max_resp_bytes: int = MAX_RESP_BYTES,
+    allow_private: bool = True,
+) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+    """Pure-stdlib non-blocking asyncio HTTP/1.1 POST JSON client with DNS-rebinding pinning, CRLF, IPv6, and byte-cap safety."""
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _h, _p, _path, req_headers = _validate_url_and_build_headers(
+        url,
+        {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(len(body_bytes)),
+            "Connection": "close",
+        },
+        headers,
+    )
+
+    async def _exchange() -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        reader, writer, _host, _port, path = await _open_pinned_http_connection(
+            url, allow_private=allow_private
+        )
+        try:
+            header_lines = [f"POST {path} HTTP/1.1"] + [
+                f"{k}: {v}" for k, v in req_headers.items()
+            ]
+            raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+            writer.write(raw_req)
+            await writer.drain()
+            status_code, resp_headers = await _read_http_response_head(reader)
+            resp_body = await _read_http_body_bytes(reader, resp_headers, max_resp_bytes)
+            text = resp_body.decode("utf-8", errors="replace").strip()
+            data = json.loads(text) if text else {}
+            return status_code, resp_headers, (data if isinstance(data, dict) else {"data": data})
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    return await asyncio.wait_for(_exchange(), timeout=timeout_s)
+
+
+async def _iter_http_body_chunks(
+    reader: asyncio.StreamReader,
+    resp_headers: Dict[str, str],
+    timeout_s: float,
+    max_resp_bytes: int = MAX_SSE_RESP_BYTES,
+) -> AsyncIterator[bytes]:
+    """Yield decoded HTTP/1.1 body chunks live (chunked TE, Content-Length, or EOF-delimited)."""
+    te = resp_headers.get("transfer-encoding", "").lower()
+    total_bytes = 0
+    if "chunked" in te:
+        while True:
+            try:
+                line = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+            except asyncio.LimitOverrunError as exc:
+                raise ValueError(f"Chunk header line too long: {exc}") from exc
+            if not line:
+                raise ConnectionError("Unexpected EOF reading SSE chunk size")
+            if not line.endswith(b"\n"):
+                raise ValueError("Truncated chunk size line")
+            size_token = line.split(b";", 1)[0].strip()
+            if not size_token or not all(c in b"0123456789abcdefABCDEF" for c in size_token):
+                raise ValueError("Malformed chunk size token")
+            chunk_size = int(size_token, 16)
+            if chunk_size == 0:
+                trailer_lines = 0
+                trailer_bytes = 0
+                while True:
+                    trailer = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                    trailer_lines += 1
+                    trailer_bytes += len(trailer)
+                    if trailer_lines > 100 or trailer_bytes > 16384:
+                        raise ValueError("SSE chunk trailers exceed safety limits")
+                break
+            if total_bytes + chunk_size > max_resp_bytes:
+                raise _PayloadTooLargeError(f"SSE stream exceeds {max_resp_bytes} byte limit")
+            remaining = chunk_size
+            while remaining > 0:
+                part = await asyncio.wait_for(
+                    reader.read(min(remaining, 16384)),
+                    timeout=timeout_s,
+                )
+                if not part:
+                    raise ConnectionError("Unexpected EOF in chunked SSE stream")
+                remaining -= len(part)
+                total_bytes += len(part)
+                yield part
+            crlf = await asyncio.wait_for(reader.readexactly(2), timeout=timeout_s)
+            if crlf != b"\r\n":
+                raise ValueError("Missing CRLF terminator after SSE chunk data")
+        return
+
+    if "content-length" in resp_headers:
+        cl_str = resp_headers["content-length"].strip()
+        if not (cl_str.isascii() and cl_str.isdigit()):
+            raise ValueError("Invalid upstream Content-Length")
+        remaining = int(cl_str)
+        if remaining > max_resp_bytes:
+            raise _PayloadTooLargeError(f"SSE response exceeds {max_resp_bytes} bytes")
+        while remaining > 0:
+            part = await asyncio.wait_for(
+                reader.read(min(remaining, 16384)),
+                timeout=timeout_s,
+            )
+            if not part:
+                raise ConnectionError("Unexpected EOF in Content-Length SSE stream")
+            remaining -= len(part)
+            yield part
+        return
+
+    while True:
+        part = await asyncio.wait_for(reader.read(16384), timeout=timeout_s)
+        if not part:
+            break
+        total_bytes += len(part)
+        if total_bytes > max_resp_bytes:
+            raise _PayloadTooLargeError(f"SSE stream exceeds {max_resp_bytes} byte limit")
+        yield part
+
+
+class _SSEStreamResponse:
+    """Live upstream HTTP/1.1 SSE (or JSON fallback) response handle with deterministic socket cleanup."""
+
+    def __init__(
+        self,
+        status_code: int,
+        headers: Dict[str, str],
+        is_sse: bool,
+        reader: Optional[asyncio.StreamReader] = None,
+        writer: Optional[asyncio.StreamWriter] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        idle_timeout_s: float = 300.0,
+        max_resp_bytes: int = MAX_SSE_RESP_BYTES,
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self.is_sse = is_sse
+        self._reader = reader
+        self._writer = writer
+        self.json_body: Dict[str, Any] = json_body if json_body is not None else {}
+        self._idle_timeout_s = idle_timeout_s
+        self._max_resp_bytes = max_resp_bytes
+        self.saw_done: bool = False
+        self._closed = False
+
+    async def iter_events(self) -> AsyncIterator[Dict[str, Any]]:
+        """Yield parsed JSON objects live as SSE data: events arrive from upstream."""
+        if not self.is_sse or self._reader is None:
+            return
+        line_buf = b""
+        data_lines: List[str] = []
+
+        def _try_parse_buffer(clear_on_fail: bool = False) -> Optional[Dict[str, Any]]:
+            nonlocal data_lines
+            if not data_lines:
+                return None
+            joined = "\n".join(data_lines).strip()
+            if not joined or joined == "[DONE]":
+                if joined == "[DONE]":
+                    self.saw_done = True
+                data_lines = []
+                return None
+            try:
+                obj = json.loads(joined)
+            except json.JSONDecodeError:
+                if clear_on_fail:
+                    data_lines = []
+                return None
+            data_lines = []
+            return obj if isinstance(obj, dict) else None
+
+        try:
+            async for raw_chunk in _iter_http_body_chunks(
+                self._reader,
+                self.headers,
+                timeout_s=self._idle_timeout_s,
+                max_resp_bytes=self._max_resp_bytes,
+            ):
+                line_buf += raw_chunk
+                while b"\n" in line_buf:
+                    raw_line, line_buf = line_buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                    if not line:
+                        parsed = _try_parse_buffer(clear_on_fail=True)
+                        if parsed is not None:
+                            yield parsed
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        val = line[5:].lstrip(" ")
+                        if val.strip() == "[DONE]":
+                            parsed = _try_parse_buffer(clear_on_fail=True)
+                            if parsed is not None:
+                                yield parsed
+                            self.saw_done = True
+                            return
+                        data_lines.append(val)
+                        # Emit immediately when a complete JSON event arrives on one line
+                        parsed = _try_parse_buffer(clear_on_fail=False)
+                        if parsed is not None:
+                            yield parsed
+            if line_buf:
+                tail = line_buf.decode("utf-8", errors="replace").rstrip("\r")
+                if tail.startswith("data:"):
+                    val = tail[5:].lstrip(" ")
+                    if val.strip() == "[DONE]":
+                        self.saw_done = True
+                    else:
+                        data_lines.append(val)
+            parsed = _try_parse_buffer(clear_on_fail=True)
+            if parsed is not None:
+                yield parsed
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._writer is not None:
+            self._writer.close()
+            try:
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+            self._writer = None
+        self._reader = None
+
+
+async def async_http_post_sse(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout_s: float = 300.0,
+    max_resp_bytes: int = MAX_SSE_RESP_BYTES,
+    allow_private: bool = True,
+) -> _SSEStreamResponse:
+    """Pure-stdlib non-blocking HTTP/1.1 POST SSE client with identical DNS-pinning & SSRF safety."""
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _h, _p, _path, req_headers = _validate_url_and_build_headers(
+        url,
+        {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "Content-Length": str(len(body_bytes)),
+            "Connection": "close",
+        },
+        headers,
+    )
+
+    async def _open() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, int, Dict[str, str]]:
+        reader, writer, _host, _port, path = await _open_pinned_http_connection(
+            url, allow_private=allow_private
+        )
+        try:
+            header_lines = [f"POST {path} HTTP/1.1"] + [
+                f"{k}: {v}" for k, v in req_headers.items()
+            ]
+            raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+            writer.write(raw_req)
+            await writer.drain()
+            status_code, resp_headers = await _read_http_response_head(reader)
+            return reader, writer, status_code, resp_headers
+        except BaseException:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise
+
+    reader, writer, status_code, resp_headers = await asyncio.wait_for(_open(), timeout=timeout_s)
+    ctype = resp_headers.get("content-type", "").lower()
+    if status_code == 200 and "text/event-stream" in ctype:
+        return _SSEStreamResponse(
+            status_code=status_code,
+            headers=resp_headers,
+            is_sse=True,
+            reader=reader,
+            writer=writer,
+            idle_timeout_s=timeout_s,
+            max_resp_bytes=max_resp_bytes,
+        )
+
+    try:
+        resp_body = await asyncio.wait_for(
+            _read_http_body_bytes(reader, resp_headers, max_resp_bytes),
+            timeout=timeout_s,
+        )
+        text = resp_body.decode("utf-8", errors="replace").strip()
+        data = json.loads(text) if text else {}
+        json_obj = data if isinstance(data, dict) else {"data": data}
+    except json.JSONDecodeError:
+        json_obj = {"error": {"message": resp_body.decode("utf-8", errors="replace")[:240]}}
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    return _SSEStreamResponse(
+        status_code=status_code,
+        headers=resp_headers,
+        is_sse=False,
+        json_body=json_obj,
+    )
 
 
 class ModelBankServer:
@@ -516,17 +1071,27 @@ class ModelBankServer:
             store=self.store,
             web_gateway=self.web_gateway,
         )
+        self.runtime_manager = ManagedRuntimeManager()
+        self._managed_node_id: Optional[str] = None
+        self._managed_watch_task: Optional[asyncio.Task] = None
+        self._managed_lifecycle_lock: Optional[asyncio.Lock] = None
         self._custom_search_provider = search_provider
         self._custom_backend_caller = backend_caller
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._llm_semaphore: Optional[asyncio.Semaphore] = None
         self._inflight: Dict[str, asyncio.Future] = {}
+        self._model_probe_inflight: Dict[str, asyncio.Task] = {}
         self._client_writers: Set[asyncio.StreamWriter] = set()
         self._bg_tasks: Set[asyncio.Task] = set()
         self.bound_host: str = config.host
         self.bound_port: int = config.port
         self._started_at: float = time.monotonic()
+        self._started_unix: int = int(time.time())
+        self._upstream_model_var: contextvars.ContextVar[Tuple[str, bool]] = (
+            contextvars.ContextVar("mb_upstream_model", default=("", False))
+        )
+        self._sse_keepalive_interval_s: float = 3.0
 
         # Live runtime metrics
         self._active_requests: int = 0
@@ -541,6 +1106,11 @@ class ModelBankServer:
         if self._llm_semaphore is None:
             self._llm_semaphore = asyncio.Semaphore(self.config.max_concurrent_llm)
         return self._llm_semaphore
+
+    def _get_managed_lifecycle_lock(self) -> asyncio.Lock:
+        if self._managed_lifecycle_lock is None:
+            self._managed_lifecycle_lock = asyncio.Lock()
+        return self._managed_lifecycle_lock
 
     def _track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._bg_tasks.add(task)
@@ -577,6 +1147,10 @@ class ModelBankServer:
             and self.config.notification_mode != "offline_only"
         ):
             self._track_task(asyncio.create_task(self.web_gateway.probe_startup_connectivity()))
+        if self._custom_backend_caller is None:
+            for node in list(self.backend_pool._nodes.values()):
+                if node.enabled and not node.draining:
+                    self._track_task(asyncio.create_task(self._probe_node_models(node)))
         return self.bound_host, self.bound_port
 
     async def stop(self) -> None:
@@ -607,8 +1181,137 @@ class ModelBankServer:
             except Exception:
                 pass
             self._server = None
+        if self._managed_watch_task is not None and not self._managed_watch_task.done():
+            self._managed_watch_task.cancel()
+        self._managed_watch_task = None
+        self._managed_node_id = None
+        try:
+            await asyncio.to_thread(self.runtime_manager.stop, 4.0)
+        except Exception:
+            pass
         if self._owns_store:
             self.store.close()
+
+    # ------------------------------------------------------------------
+    # Upstream Model Discovery (/v1/models) & Resolution
+    # ------------------------------------------------------------------
+    async def _probe_node_models(
+        self, node: BackendNode, force: bool = False
+    ) -> List[str]:
+        """Non-blocking probe of GET {node.base_url}/v1/models with per-node coalescing, TTL caching & SSRF safety."""
+        now = time.monotonic()
+        if (
+            not force
+            and node.models_probed_at > 0.0
+            and (now - node.models_probed_at) < MODEL_PROBE_TTL_S
+        ):
+            return list(node.discovered_models)
+
+        probe_key = f"{node.node_id}:{id(node)}"
+        existing_task = self._model_probe_inflight.get(probe_key)
+        if existing_task is not None and not existing_task.done():
+            try:
+                return await asyncio.shield(existing_task)
+            except Exception:
+                return list(node.discovered_models)
+
+        async def _do_probe() -> List[str]:
+            url = f"{node.base_url}/v1/models"
+            headers: Dict[str, str] = {}
+            api_key = node.api_key or self.config.backend_api_key
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            try:
+                status, _, data = await async_http_get_json(
+                    url=url,
+                    headers=headers,
+                    timeout_s=MODEL_PROBE_TIMEOUT_S,
+                    allow_private=self.config.allow_private_backends and node.allow_private,
+                )
+                node.models_probed_at = time.monotonic()
+                if status == 200 and isinstance(data, dict):
+                    raw_items = data.get("data")
+                    found: List[str] = []
+                    seen: Set[str] = set()
+                    if isinstance(raw_items, list):
+                        for item in raw_items:
+                            if not isinstance(item, dict):
+                                continue
+                            mid = str(item.get("id") or "").strip()
+                            if mid and not has_control_chars(mid) and mid not in seen:
+                                seen.add(mid)
+                                found.append(mid)
+                    if found:
+                        node.discovered_models = found
+                return list(node.discovered_models)
+            except Exception:
+                node.models_probed_at = time.monotonic()
+                return list(node.discovered_models)
+
+        task = asyncio.create_task(_do_probe())
+        self._model_probe_inflight[probe_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._model_probe_inflight.get(probe_key) is task:
+                self._model_probe_inflight.pop(probe_key, None)
+
+    async def handle_list_models(
+        self,
+    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        """Handle GET /v1/models with cached upstream discovery and deduplication."""
+        if self._custom_backend_caller is None:
+            healthy_nodes = [
+                n
+                for n in list(self.backend_pool._nodes.values())
+                if n.enabled
+                and not n.draining
+                and n.effective_circuit_state(self.config.backend_cb_recovery_timeout_s) != "OPEN"
+            ]
+            if healthy_nodes:
+                await asyncio.gather(
+                    *(self._probe_node_models(n, force=False) for n in healthy_nodes),
+                    return_exceptions=True,
+                )
+
+        model_ids: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(mid: str) -> None:
+            clean = str(mid or "").strip()
+            if clean and not has_control_chars(clean) and clean not in seen:
+                seen.add(clean)
+                model_ids.append(clean)
+
+        for n in list(self.backend_pool._nodes.values()):
+            if not n.enabled or n.draining:
+                continue
+            if n.effective_circuit_state(self.config.backend_cb_recovery_timeout_s) == "OPEN":
+                continue
+            for mid in n.discovered_models:
+                _add(mid)
+            if n.model:
+                _add(n.model)
+
+        if self.config.backend_model:
+            _add(self.config.backend_model)
+
+        return (
+            200,
+            {"X-ModelBank-Mode": self.config.notification_mode},
+            {
+                "object": "list",
+                "data": [
+                    {
+                        "id": mid,
+                        "object": "model",
+                        "created": self._started_unix,
+                        "owned_by": "modelbank",
+                    }
+                    for mid in model_ids
+                ],
+            },
+        )
 
     # ------------------------------------------------------------------
     # Hot-Plug Multi-Backend LLM Invocation with Per-Node Failover
@@ -616,9 +1319,19 @@ class ModelBankServer:
     async def _call_backend_chat(
         self, payload: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], str]:
+        data, node_id, resolved_model, overridden = await self._call_backend_chat_with_model(
+            payload
+        )
+        self._upstream_model_var.set((resolved_model, overridden))
+        return data, node_id
+
+    async def _call_backend_chat_with_model(
+        self, payload: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], str, str, bool]:
         self.backend_invocations += 1
+        requested_model = str(payload.get("model") or self.config.backend_model or "")
         if self._custom_backend_caller is not None:
-            return await self._custom_backend_caller(payload), "custom"
+            return await self._custom_backend_caller(payload), "custom", requested_model, False
 
         tried: Set[str] = set()
         last_exc: Optional[Exception] = None
@@ -636,10 +1349,10 @@ class ModelBankServer:
             if node is None:
                 break
 
-            req_payload = payload
-            if node.model:
-                req_payload = dict(payload)
-                req_payload["model"] = node.model
+            resolved_model, overridden = node.resolve_model_for_request(requested_model)
+            req_payload = dict(payload)
+            if resolved_model:
+                req_payload["model"] = resolved_model
 
             url = f"{node.base_url}/v1/chat/completions"
             headers: Dict[str, str] = {}
@@ -648,23 +1361,43 @@ class ModelBankServer:
                 headers["Authorization"] = f"Bearer {api_key}"
 
             released = False
+            node_allow_priv = self.config.allow_private_backends and node.allow_private
             try:
                 status, _, data = await async_http_post_json(
                     url=url,
                     payload=req_payload,
                     headers=headers,
                     timeout_s=self.config.backend_timeout_s,
-                    allow_private=self.config.allow_private_backends,
+                    allow_private=node_allow_priv,
                 )
+                if status == 404:
+                    err_msg = _sanitize_upstream_error(data, status)
+                    if _MODEL_NOT_FOUND_RE.search(err_msg) or not node.discovered_models:
+                        await self._probe_node_models(node, force=True)
+                        retry_model, retry_overridden = node.resolve_model_for_request(
+                            requested_model
+                        )
+                        if retry_model and retry_model != resolved_model:
+                            req_payload = dict(req_payload)
+                            req_payload["model"] = retry_model
+                            resolved_model = retry_model
+                            overridden = retry_overridden
+                            status, _, data = await async_http_post_json(
+                                url=url,
+                                payload=req_payload,
+                                headers=headers,
+                                timeout_s=self.config.backend_timeout_s,
+                                allow_private=node_allow_priv,
+                            )
                 if status >= 500:
                     raise RuntimeError(f"Backend[{node.node_id}] HTTP {status}")
                 if status >= 400:
                     self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
                     released = True
-                    raise ValueError(f"Backend client error HTTP {status}")
+                    raise ValueError(_sanitize_upstream_error(data, status))
                 self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
                 released = True
-                return data, node.node_id
+                return data, node.node_id, resolved_model, overridden
             except ValueError:
                 raise
             except asyncio.CancelledError:
@@ -689,6 +1422,108 @@ class ModelBankServer:
                 if not released:
                     self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
                     released = True
+
+        raise RuntimeError(
+            f"All backend pool nodes unavailable after {max_attempts} attempts ({type(last_exc).__name__ if last_exc else 'none'})"
+        )
+
+    async def _open_backend_sse(
+        self, payload: Dict[str, Any]
+    ) -> Tuple[_SSEStreamResponse, BackendNode, str, bool]:
+        """Open live upstream SSE stream (or JSON fallback) with failover & 404 model re-probe retry.
+
+        Caller owns releasing the returned BackendNode slot AND closing the _SSEStreamResponse.
+        """
+        self.backend_invocations += 1
+        requested_model = str(payload.get("model") or self.config.backend_model or "")
+        tried: Set[str] = set()
+        last_exc: Optional[Exception] = None
+        max_attempts = max(
+            1,
+            len(self.backend_pool) + int(self.config.backend_max_retries),
+        )
+
+        for attempt in range(max_attempts):
+            node = self.backend_pool.acquire_node(exclude_ids=tried)
+            if node is None and len(self.backend_pool) == 1 and tried:
+                tried.clear()
+                node = self.backend_pool.acquire_node()
+            if node is None:
+                break
+
+            resolved_model, overridden = node.resolve_model_for_request(requested_model)
+            req_payload = dict(payload)
+            if resolved_model:
+                req_payload["model"] = resolved_model
+            req_payload["stream"] = True
+
+            url = f"{node.base_url}/v1/chat/completions"
+            headers: Dict[str, str] = {}
+            api_key = node.api_key or self.config.backend_api_key
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            hand_off = False
+            node_allow_priv = self.config.allow_private_backends and node.allow_private
+            try:
+                sse_resp = await async_http_post_sse(
+                    url=url,
+                    payload=req_payload,
+                    headers=headers,
+                    timeout_s=self.config.backend_timeout_s,
+                    allow_private=node_allow_priv,
+                )
+                if sse_resp.status_code == 404:
+                    err_msg = _sanitize_upstream_error(sse_resp.json_body, 404)
+                    if _MODEL_NOT_FOUND_RE.search(err_msg) or not node.discovered_models:
+                        await self._probe_node_models(node, force=True)
+                        retry_model, retry_overridden = node.resolve_model_for_request(
+                            requested_model
+                        )
+                        if retry_model and retry_model != resolved_model:
+                            await sse_resp.aclose()
+                            req_payload = dict(req_payload)
+                            req_payload["model"] = retry_model
+                            resolved_model = retry_model
+                            overridden = retry_overridden
+                            sse_resp = await async_http_post_sse(
+                                url=url,
+                                payload=req_payload,
+                                headers=headers,
+                                timeout_s=self.config.backend_timeout_s,
+                                allow_private=node_allow_priv,
+                            )
+                if sse_resp.status_code >= 500:
+                    await sse_resp.aclose()
+                    raise RuntimeError(f"Backend[{node.node_id}] HTTP {sse_resp.status_code}")
+                if sse_resp.status_code >= 400:
+                    err_text = _sanitize_upstream_error(sse_resp.json_body, sse_resp.status_code)
+                    await sse_resp.aclose()
+                    self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
+                    hand_off = True
+                    raise ValueError(err_text)
+                hand_off = True
+                return sse_resp, node, resolved_model, overridden
+            except ValueError:
+                raise
+            except asyncio.CancelledError:
+                if not hand_off:
+                    self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
+                    hand_off = True
+                raise
+            except Exception as exc:
+                if not hand_off:
+                    self.backend_pool.release_node(
+                        node.node_id,
+                        success=False,
+                        error=type(exc).__name__,
+                        node_ref=node,
+                    )
+                    hand_off = True
+                tried.add(node.node_id)
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(0.03 * (attempt + 1))
 
         raise RuntimeError(
             f"All backend pool nodes unavailable after {max_attempts} attempts ({type(last_exc).__name__ if last_exc else 'none'})"
@@ -719,9 +1554,14 @@ class ModelBankServer:
         )
         updated = copy.deepcopy(messages)
         if updated and str(updated[0].get("role") or "") == "system":
-            updated[0]["content"] = (
-                f"{updated[0].get('content') or ''}\n\n{block}".strip()
-            )
+            orig = updated[0].get("content")
+            if isinstance(orig, list):
+                orig.append({"type": "text", "text": block})
+                updated[0]["content"] = orig
+            elif orig is None or isinstance(orig, str):
+                updated[0]["content"] = f"{orig or ''}\n\n{block}".strip()
+            else:
+                updated[0]["content"] = f"{orig}\n\n{block}".strip()
         else:
             updated.insert(0, {"role": "system", "content": block})
         return updated
@@ -738,6 +1578,7 @@ class ModelBankServer:
         tool_guard_meta: Optional[Dict[str, Any]] = None,
         tool_guard_header: str = "clean",
         force_offline: bool = False,
+        upstream_model: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, str]]:
         mode = self.config.notification_mode
         search_used = len(web_results) > 0 and mode != "offline_only" and not force_offline
@@ -865,6 +1706,8 @@ class ModelBankServer:
             "X-ModelBank-Collaboration": collab_hdr,
             "X-ModelBank-Tool-Guard": tool_guard_header,
         }
+        if upstream_model:
+            headers["X-ModelBank-Upstream-Model"] = upstream_model
 
         if mode == "silent_audited":
             self.store.log_audit(
@@ -932,28 +1775,21 @@ class ModelBankServer:
         )
         backend_payload["messages"] = working_messages
 
-        # Normalize outbound reasoning_effort for strict upstream vLLM/standard servers
+        # Resolve 4-tier reasoning_effort into chat_template_kwargs without invalid top-level values
         explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
-        if explicit_effort is not None and str(explicit_effort).strip() != "":
-            exp_str = str(explicit_effort).strip()
-            if exp_str.lower() == "off":
-                backend_payload.pop("reasoning_effort", None)
-            else:
-                backend_payload["reasoning_effort"] = exp_str
-        else:
-            eff_low = str(effort or "").strip().lower()
-            if eff_low == "off" or not eff_low:
-                backend_payload.pop("reasoning_effort", None)
-            elif eff_low == "xhigh":
-                backend_payload["reasoning_effort"] = "high"
-            else:
-                backend_payload["reasoning_effort"] = str(effort).strip()
+        _apply_reasoning_effort(
+            backend_payload=backend_payload,
+            explicit_effort=explicit_effort,
+            bandit_effort=effort,
+            backend_type=self.config.backend_type,
+        )
 
         web_results: List[WebEvidenceResult] = []
         seen_turn_queries: Set[str] = set()
         force_offline = bool(req_offline or (self.config.notification_mode == "offline_only"))
         llm_sem = self._get_llm_semaphore()
 
+        self._upstream_model_var.set(("", False))
         resp_obj, served_node, collab_web, collab_report = await self.collaborator.run(
             req_body=req_body,
             working_messages=working_messages,
@@ -963,6 +1799,7 @@ class ModelBankServer:
             force_offline=force_offline,
             llm_semaphore=llm_sem,
         )
+        upstream_model, _ = self._upstream_model_var.get()
         if collab_web:
             web_results.extend(collab_web)
 
@@ -1013,7 +1850,9 @@ class ModelBankServer:
             working_messages.append(tool_hist)
             backend_payload["messages"] = working_messages
             async with llm_sem:
-                resp_obj, served_node = await self._call_backend_chat(backend_payload)
+                resp_obj, served_node, upstream_model, _ = await self._call_backend_chat_with_model(
+                    backend_payload
+                )
 
         resp_obj, tool_guard_meta, tool_guard_hdr = normalize_and_guard_tool_calls(
             resp_obj,
@@ -1043,6 +1882,7 @@ class ModelBankServer:
             tool_guard_meta=tool_guard_meta,
             tool_guard_header=tool_guard_hdr,
             force_offline=force_offline,
+            upstream_model=upstream_model,
         )
 
         self.bandit.record_outcome(
@@ -1079,18 +1919,9 @@ class ModelBankServer:
 
         return final_obj, resp_headers
 
-    async def handle_chat_completions(
-        self, req_body: Dict[str, Any]
-    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-        self.total_chat_requests += 1
-        messages = req_body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            return (
-                400,
-                {"X-ModelBank-Mode": self.config.notification_mode},
-                {"error": {"message": "'messages' must be a non-empty list"}},
-            )
-
+    def _prepare_chat_request(self, req_body: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute canonical routing, effort, and cache isolation parameters for chat & streaming."""
+        messages = req_body.get("messages") or []
         user_prompt = _extract_user_prompt(messages)
         canonical_prompt = _canonicalize_messages(messages)
         model_name = str(req_body.get("model") or self.config.backend_model)
@@ -1109,7 +1940,9 @@ class ModelBankServer:
         context_bucket, arm = self.bandit.select_arm(
             user_prompt, offline_only=req_offline
         )
-        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
+        raw_ctk = req_body.get("chat_template_kwargs")
+        ctk_effort = raw_ctk.get("reasoning_effort") if isinstance(raw_ctk, dict) else None
+        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort") or ctk_effort
         effort = str(explicit_effort or arm.effort)
         collab_mode = self.collaborator.resolve_mode(req_body)
         cache_effort = f"{explicit_effort or 'auto'}|collab={collab_mode}"
@@ -1119,6 +1952,7 @@ class ModelBankServer:
             "tools": req_body.get("tools"),
             "tool_choice": req_body.get("tool_choice"),
             "response_format": req_body.get("response_format"),
+            "chat_template_kwargs": raw_ctk if isinstance(raw_ctk, dict) else None,
             "screen_size": opts.get("screen_size"),
             "block_destructive": opts.get("block_destructive"),
             "max_tokens": req_body.get("max_tokens"),
@@ -1137,39 +1971,91 @@ class ModelBankServer:
             extra_salt=extra_salt,
         )
         cache_eligible = (temperature <= 0.3) and (not bypass_cache)
+        return {
+            "messages": messages,
+            "user_prompt": user_prompt,
+            "model_name": model_name,
+            "req_offline": req_offline,
+            "use_kb": use_kb,
+            "allow_prefetch": allow_prefetch,
+            "context_bucket": context_bucket,
+            "arm": arm,
+            "collab_mode": collab_mode,
+            "effort": effort,
+            "kb_top_k": kb_top_k,
+            "kb_version": kb_version,
+            "cache_key": cache_key,
+            "cache_eligible": cache_eligible,
+        }
+
+    async def _lookup_response_cache(
+        self,
+        cache_key: str,
+        context_bucket: str,
+        kb_version: int,
+    ) -> Optional[Tuple[Dict[str, str], Dict[str, Any]]]:
+        cached, tier = await asyncio.to_thread(
+            self.store.get_response_cache_with_tier, cache_key
+        )
+        if cached is None:
+            return None
+        self.response_cache_hits += 1
+        if tier == "ram_response":
+            self.ram_cache_hits += 1
+        else:
+            self.disk_cache_hits += 1
+        self.store.log_audit(
+            "cache_hit",
+            {
+                "tier": tier,
+                "context_bucket": context_bucket,
+                "kb_version": kb_version,
+            },
+        )
+        body = copy.deepcopy(cached.get("body", cached))
+        if isinstance(body.get("modelbank_meta"), dict):
+            body["modelbank_meta"]["cache_hit"] = tier
+            body["modelbank_meta"]["cached"] = True
+        hdrs = dict(cached.get("headers") or {})
+        hdrs["X-ModelBank-Mode"] = self.config.notification_mode
+        hdrs["X-ModelBank-Cache-Hit"] = tier
+        hdrs["X-ModelBank-Single-Flight"] = "miss"
+        hdrs["X-ModelBank-Circuit-State"] = self.web_gateway.circuit_state
+        hdrs.setdefault("X-ModelBank-Search-Used", "false")
+        hdrs.setdefault("X-ModelBank-Trust-Score", "1.00")
+        hdrs.setdefault("X-ModelBank-Backend-Node", "cache")
+        return hdrs, body
+
+    async def handle_chat_completions(
+        self, req_body: Dict[str, Any]
+    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        self.total_chat_requests += 1
+        messages = req_body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return (
+                400,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"error": {"message": "'messages' must be a non-empty list"}},
+            )
+
+        ctx = self._prepare_chat_request(req_body)
+        user_prompt = ctx["user_prompt"]
+        context_bucket = ctx["context_bucket"]
+        arm = ctx["arm"]
+        effort = ctx["effort"]
+        kb_top_k = ctx["kb_top_k"]
+        kb_version = ctx["kb_version"]
+        cache_key = ctx["cache_key"]
+        cache_eligible = ctx["cache_eligible"]
+        req_offline = ctx["req_offline"]
+        use_kb = ctx["use_kb"]
+        allow_prefetch = ctx["allow_prefetch"]
 
         # 1) Tier-0 RAMDisk -> Tier-1 NVMe Disk Response Cache Lookup
         if cache_eligible:
-            cached, tier = await asyncio.to_thread(
-                self.store.get_response_cache_with_tier, cache_key
-            )
-            if cached is not None:
-                self.response_cache_hits += 1
-                if tier == "ram_response":
-                    self.ram_cache_hits += 1
-                else:
-                    self.disk_cache_hits += 1
-                self.store.log_audit(
-                    "cache_hit",
-                    {
-                        "tier": tier,
-                        "context_bucket": context_bucket,
-                        "kb_version": kb_version,
-                    },
-                )
-                body = copy.deepcopy(cached.get("body", cached))
-                if isinstance(body.get("modelbank_meta"), dict):
-                    body["modelbank_meta"]["cache_hit"] = tier
-                    body["modelbank_meta"]["cached"] = True
-                hdrs = dict(cached.get("headers") or {})
-                hdrs["X-ModelBank-Mode"] = self.config.notification_mode
-                hdrs["X-ModelBank-Cache-Hit"] = tier
-                hdrs["X-ModelBank-Single-Flight"] = "miss"
-                hdrs["X-ModelBank-Circuit-State"] = self.web_gateway.circuit_state
-                hdrs.setdefault("X-ModelBank-Search-Used", "false")
-                hdrs.setdefault("X-ModelBank-Trust-Score", "1.00")
-                hdrs.setdefault("X-ModelBank-Backend-Node", "cache")
-                return 200, hdrs, body
+            hit = await self._lookup_response_cache(cache_key, context_bucket, kb_version)
+            if hit is not None:
+                return 200, hit[0], hit[1]
 
         # 2) Single-Flight Request Coalescing (100 concurrent identical queries -> 1 backend call)
         if self.config.enable_single_flight and cache_eligible:
@@ -1346,6 +2232,9 @@ class ModelBankServer:
         )
 
         raw_out = result.output if isinstance(result.output, dict) else {"result": result.output}
+        meta_status = result.status
+        meta_note = result.note
+        upstream_model = ""
         if isinstance(raw_out.get("data"), list):
             data_items = raw_out["data"]
         else:
@@ -1360,6 +2249,71 @@ class ModelBankServer:
                 item["fallback_strategy"] = raw_out["fallback_strategy"]
             if result.note:
                 item["note"] = result.note
+
+            # Native single-model synthesis fallback via ModelBank-MB1-Ultra
+            can_synthesize = (
+                result.status == "fallback_native"
+                and (req_body.get("native_synthesize", True) is not False)
+                and (self._custom_backend_caller is not None or len(self.backend_pool) > 0)
+                and expert_name in ("image_gen", "video_gen")
+            )
+            if can_synthesize:
+                size_hint = str(req_body.get("size") or "1024x1024")
+                if expert_name == "image_gen":
+                    synth_prompt = (
+                        "Create a crisp, self-contained vector SVG artwork "
+                        f'(xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024", size {size_hint}) '
+                        f"depicting: {prompt}\n"
+                        "Output ONLY the raw <svg>...</svg> markup with balanced composition, "
+                        "rich lighting gradients, and zero commentary."
+                    )
+                else:
+                    synth_prompt = (
+                        "Create a self-contained animated HTML5 Canvas/WebGL2/SVG keyframe scene "
+                        "(starting with <!DOCTYPE html> and ending with </html>) OR a runnable Manim "
+                        f"Python script fenced in ```python``` depicting: {prompt}\n"
+                        "Include smooth animation loop and responsive viewport handling."
+                    )
+                synth_payload: Dict[str, Any] = {
+                    "model": str(req_body.get("model") or self.config.backend_model),
+                    "messages": [{"role": "user", "content": synth_prompt}],
+                    "temperature": 0.3,
+                    "max_tokens": 4096,
+                    "chat_template_kwargs": {"reasoning_effort": "low"},
+                    "stream": False,
+                }
+                try:
+                    synth_timeout = min(float(self.config.backend_timeout_s), 90.0)
+                    async def _run_native_synth() -> Tuple[Dict[str, Any], str, str, bool]:
+                        async with self._get_llm_semaphore():
+                            return await self._call_backend_chat_with_model(synth_payload)
+
+                    synth_resp, _, upstream_model, _ = await asyncio.wait_for(
+                        _run_native_synth(),
+                        timeout=synth_timeout,
+                    )
+                    choices = synth_resp.get("choices") or []
+                    synth_text = ""
+                    if choices and isinstance(choices[0], dict):
+                        synth_text = str((choices[0].get("message") or {}).get("content") or "")
+                    if expert_name == "image_gen":
+                        svg_art = _extract_svg_artifact(synth_text)
+                        if svg_art:
+                            item["svg"] = svg_art
+                            item["mime_type"] = "image/svg+xml"
+                            item["b64_json"] = base64.b64encode(svg_art.encode("utf-8")).decode("ascii")
+                            meta_status = "ok_native_svg"
+                            meta_note = "Synthesized locally as vector SVG via native model."
+                    else:
+                        vid_art, vid_fmt = _extract_video_artifact(synth_text)
+                        if vid_art:
+                            item["artifact"] = vid_art
+                            item["format"] = vid_fmt
+                            meta_status = "ok_native_animation"
+                            meta_note = f"Synthesized locally as {vid_fmt} via native model."
+                except Exception:
+                    pass
+
             data_items = [item]
 
         payload = {
@@ -1368,19 +2322,21 @@ class ModelBankServer:
             "modelbank_meta": {
                 "expert": result.expert,
                 "modality": result.modality,
-                "status": result.status,
+                "status": meta_status,
                 "cached": result.cached,
                 "circuit_state": result.circuit_state,
                 "latency_ms": result.latency_ms,
-                "note": result.note,
+                "note": meta_note,
             },
         }
         headers = {
             "X-ModelBank-Mode": self.config.notification_mode,
             "X-ModelBank-Expert": result.expert,
-            "X-ModelBank-Expert-Status": result.status,
+            "X-ModelBank-Expert-Status": meta_status,
             "X-ModelBank-Cache-Hit": "omni_cache" if result.cached else "miss",
         }
+        if upstream_model:
+            headers["X-ModelBank-Upstream-Model"] = upstream_model
         return 200, headers, payload
 
     async def handle_kb_ingest(
@@ -1464,6 +2420,8 @@ class ModelBankServer:
         )
         replace = bool(req_body.get("replace", False))
         self.backend_pool.add_node(node, replace=replace)
+        if self._custom_backend_caller is None and node.enabled and not node.draining:
+            self._track_task(asyncio.create_task(self._probe_node_models(node, force=True)))
         return (
             200,
             {"X-ModelBank-Mode": self.config.notification_mode},
@@ -1643,12 +2601,10 @@ class ModelBankServer:
         )
 
     @staticmethod
-    async def _send_sse_completion(
+    async def _write_sse_headers(
         writer: asyncio.StreamWriter,
-        payload: Dict[str, Any],
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Emit standard /v1/chat/completions SSE stream (including indexed delta.tool_calls + periodic drain)."""
         headers = {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache",
@@ -1667,7 +2623,14 @@ class ModelBankServer:
             + "\r\n"
         ).encode("utf-8")
         writer.write(head)
+        await writer.drain()
 
+    @staticmethod
+    async def _write_sse_body(
+        writer: asyncio.StreamWriter,
+        payload: Dict[str, Any],
+    ) -> None:
+        """Write SSE chat.completion.chunk sequence (including tool_calls + modelbank_meta + [DONE])."""
         cid = str(payload.get("id") or f"chatcmpl-{int(time.time()*1000)}")
         model = str(payload.get("model") or "ModelBank/ModelBank-MB1-Ultra")
         created = int(payload.get("created") or time.time())
@@ -1732,6 +2695,669 @@ class ModelBankServer:
         writer.write(_chunk({}, fin=finish_reason, meta=payload.get("modelbank_meta")))
         writer.write(b"data: [DONE]\n\n")
         await writer.drain()
+
+    @classmethod
+    async def _send_sse_completion(
+        cls,
+        writer: asyncio.StreamWriter,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Emit standard /v1/chat/completions SSE stream (including indexed delta.tool_calls + periodic drain)."""
+        await cls._write_sse_headers(writer, extra_headers=extra_headers)
+        await cls._write_sse_body(writer, payload)
+
+    async def _handle_streaming_chat(
+        self,
+        writer: asyncio.StreamWriter,
+        req_body: Dict[str, Any],
+        cors_hdrs: Dict[str, str],
+        keep_alive: bool,
+    ) -> bool:
+        """Handle stream=true chat completions with cache hit, live upstream SSE passthrough, or keepalive."""
+        messages = req_body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            await self._send_http_response(
+                writer,
+                400,
+                {"error": {"message": "'messages' must be a non-empty list"}},
+                extra_headers={**cors_hdrs, "X-ModelBank-Mode": self.config.notification_mode},
+                keep_alive=keep_alive,
+            )
+            return keep_alive
+
+        self.total_chat_requests += 1
+        ctx = self._prepare_chat_request(req_body)
+        user_prompt = ctx["user_prompt"]
+        context_bucket = ctx["context_bucket"]
+        arm = ctx["arm"]
+        effort = ctx["effort"]
+        kb_top_k = ctx["kb_top_k"]
+        kb_version = ctx["kb_version"]
+        cache_key = ctx["cache_key"]
+        cache_eligible = ctx["cache_eligible"]
+        req_offline = ctx["req_offline"]
+        use_kb = ctx["use_kb"]
+        allow_prefetch = ctx["allow_prefetch"]
+        collab_mode = ctx["collab_mode"]
+
+        # 1) Tier-0/Tier-1 cache hit -> instant SSE emission (<1 ms)
+        if cache_eligible:
+            hit = await self._lookup_response_cache(cache_key, context_bucket, kb_version)
+            if hit is not None:
+                await self._send_sse_completion(
+                    writer,
+                    hit[1],
+                    extra_headers={**cors_hdrs, **hit[0], "X-ModelBank-Streaming": "cache_hit"},
+                )
+                return False
+
+        profile = classify_task_profile(messages or user_prompt)
+        collab_active = self.collaborator.should_collaborate(profile, collab_mode, user_prompt)
+        if (
+            collab_active
+            and collab_mode == "auto"
+            and profile != "browsecomp_research"
+            and _has_multimodal_content(messages)
+        ):
+            # Multimodal vision turns skip blind prose Critic anyway; stream live tokens directly!
+            collab_active = False
+        can_live_stream = (self._custom_backend_caller is None) and (not collab_active)
+
+        # 2) Path B: Multi-Expert Collaboration active -> immediate HTTP 200 SSE + keepalive heartbeats
+        if collab_active:
+            self.total_chat_requests = max(0, self.total_chat_requests - 1)
+            await self._write_sse_headers(
+                writer,
+                extra_headers={
+                    **cors_hdrs,
+                    "X-ModelBank-Mode": self.config.notification_mode,
+                    "X-ModelBank-Streaming": "keepalive_buffered",
+                    "X-ModelBank-Collaboration": f"pending:{profile}",
+                },
+            )
+            sse_lock = asyncio.Lock()
+            done_ev = asyncio.Event()
+            interval = max(0.05, float(self._sse_keepalive_interval_s))
+
+            async def _keepalive_loop() -> None:
+                try:
+                    while not done_ev.is_set():
+                        try:
+                            await asyncio.wait_for(done_ev.wait(), timeout=interval)
+                            return
+                        except asyncio.TimeoutError:
+                            async with sse_lock:
+                                writer.write(b": modelbank-keepalive\n\n")
+                                await writer.drain()
+                except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                    return
+
+            ka_task = asyncio.create_task(_keepalive_loop())
+            try:
+                st_code, _rh, payload = await self.handle_chat_completions(req_body)
+            except Exception as exc:
+                st_code = 400 if isinstance(exc, ValueError) else 502
+                payload = {"error": {"message": str(exc)[:240] if isinstance(exc, ValueError) else f"Upstream backend error ({type(exc).__name__})"}}
+            finally:
+                done_ev.set()
+                ka_task.cancel()
+                try:
+                    await ka_task
+                except Exception:
+                    pass
+
+            async with sse_lock:
+                if st_code == 200:
+                    await self._write_sse_body(writer, payload)
+                else:
+                    err_evt = json.dumps({"error": payload.get("error", payload)}, ensure_ascii=False)
+                    writer.write(f"data: {err_evt}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                    await writer.drain()
+            return False
+
+        # 3) Path C: Custom mock backend caller (non-collab) -> buffered SSE emission
+        if not can_live_stream:
+            self.total_chat_requests = max(0, self.total_chat_requests - 1)
+            st_code, extra_hdrs, payload = await self.handle_chat_completions(req_body)
+            merged_hdrs = {**cors_hdrs, **extra_hdrs}
+            if st_code == 200:
+                await self._send_sse_completion(writer, payload, extra_headers=merged_hdrs)
+                return False
+            await self._send_http_response(
+                writer, st_code, payload, extra_headers=merged_hdrs, keep_alive=keep_alive
+            )
+            return keep_alive
+
+        # 4) Path A: TRUE Real-Time Upstream SSE Passthrough (zero buffering delay + full tool_guard safety!)
+        t0 = time.perf_counter()
+        effective_kb_k = kb_top_k if (self.config.kb_top_k > 0 and use_kb) else 0
+        experiences = (
+            self.store.search_experiences(
+                user_prompt,
+                top_k=effective_kb_k,
+                min_confidence=0.70,
+                min_overlap=0.18,
+            )
+            if effective_kb_k > 0
+            else []
+        )
+        working_messages = self._inject_experience_memory(messages, experiences, kb_version)
+
+        backend_payload = {
+            k: v
+            for k, v in req_body.items()
+            if k not in (
+                "bypass_cache",
+                "effort",
+                "stream",
+                "modelbank_options",
+                "collaboration_mode",
+                "web_search",
+            )
+        }
+        backend_payload["stream"] = True
+        backend_payload["model"] = ctx["model_name"]
+        backend_payload["messages"] = working_messages
+        explicit_effort = req_body.get("reasoning_effort") or req_body.get("effort")
+        _apply_reasoning_effort(
+            backend_payload=backend_payload,
+            explicit_effort=explicit_effort,
+            bandit_effort=effort,
+            backend_type=self.config.backend_type,
+        )
+
+        force_offline = bool(req_offline or (self.config.notification_mode == "offline_only"))
+        llm_sem = self._get_llm_semaphore()
+        max_rounds = max(0, int(self.config.max_tool_rounds))
+        has_tools = bool(req_body.get("tools"))
+        hold_tool_tags = has_tools or (max_rounds > 0 and not force_offline)
+        web_results: List[WebEvidenceResult] = []
+        seen_turn_queries: Set[str] = set()
+        collab_report = CollaborationReport(
+            enabled=False,
+            mode=collab_mode,
+            profile=profile,
+            experts_invoked=["single_pass_live_sse"],
+            parallel_candidates=1,
+            consensus_agreed=True,
+            self_corrected=False,
+            verifier_checks=[],
+            critic_verdict="SKIPPED",
+            rounds=1,
+            web_citations_used=0,
+            fallback_used=False,
+            elapsed_ms=0.0,
+        )
+
+        headers_sent = False
+        last_cid = f"chatcmpl-{int(time.time()*1000)}"
+        last_model = ctx["model_name"]
+        last_created = int(time.time())
+        last_finish_reason = "stop"
+        served_node = "unknown"
+        upstream_model = ""
+        final_resp_obj: Optional[Dict[str, Any]] = None
+        non_sse_json: Optional[Dict[str, Any]] = None
+        last_round_emitted_content = ""
+
+        async def _write_client_bytes(raw: bytes) -> None:
+            try:
+                writer.write(raw)
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError) as exc:
+                raise _ClientDisconnectError(str(exc)) from exc
+
+        async def _emit_midstream_error(exc: Exception) -> bool:
+            err_msg = (
+                str(exc)[:240]
+                if isinstance(exc, ValueError)
+                else f"Upstream backend error ({type(exc).__name__})"
+            )
+            err_evt = json.dumps({"error": {"message": err_msg}}, ensure_ascii=False)
+            try:
+                writer.write(f"data: {err_evt}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                await writer.drain()
+            except OSError:
+                pass
+            return False
+
+        for round_idx in range(max_rounds + 1):
+            backend_payload["messages"] = working_messages
+            async with llm_sem:
+                try:
+                    sse_resp, node, resolved_model, _overridden = await self._open_backend_sse(
+                        backend_payload
+                    )
+                except Exception as exc:
+                    if not headers_sent:
+                        raise
+                    return await _emit_midstream_error(exc)
+                served_node = node.node_id
+                upstream_model = resolved_model
+                node_released = False
+                try:
+                    if not sse_resp.is_sse:
+                        non_sse_json = sse_resp.json_body
+                        self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
+                        node_released = True
+                    else:
+                        if not headers_sent:
+                            init_hdrs = {
+                                **cors_hdrs,
+                                "X-ModelBank-Mode": self.config.notification_mode,
+                                "X-ModelBank-Streaming": "live_passthrough",
+                                "X-ModelBank-Backend-Node": served_node,
+                                "X-ModelBank-Context-Bucket": context_bucket,
+                                "X-ModelBank-Arm-Id": arm.arm_id,
+                                "X-ModelBank-KB-Hits": str(len(experiences)),
+                                "X-ModelBank-Collaboration": collab_report.header_value(),
+                                "X-ModelBank-Cache-Hit": "miss",
+                                "X-ModelBank-Circuit-State": self.web_gateway.circuit_state,
+                            }
+                            if upstream_model:
+                                init_hdrs["X-ModelBank-Upstream-Model"] = upstream_model
+                            try:
+                                await self._write_sse_headers(writer, extra_headers=init_hdrs)
+                            except (ConnectionResetError, BrokenPipeError) as exc:
+                                raise _ClientDisconnectError(str(exc)) from exc
+                            headers_sent = True
+
+                        content_parts: List[str] = []
+                        reasoning_parts: List[str] = []
+                        tool_calls_map: Dict[int, Dict[str, Any]] = {}
+                        pending_content = ""
+                        emitted_content_parts: List[str] = []
+                        round_finish: Optional[str] = None
+
+                        async for evt in sse_resp.iter_events():
+                            if evt.get("id"):
+                                last_cid = str(evt["id"])
+                            if evt.get("model"):
+                                last_model = str(evt["model"])
+                            if evt.get("created"):
+                                try:
+                                    last_created = int(evt["created"])
+                                except (TypeError, ValueError):
+                                    pass
+                            choices = evt.get("choices") or []
+                            if not choices or not isinstance(choices[0], dict):
+                                continue
+                            ch0 = choices[0]
+                            if ch0.get("finish_reason"):
+                                round_finish = str(ch0["finish_reason"])
+                            delta = ch0.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                delta = {}
+
+                            out_delta: Dict[str, Any] = {}
+                            if delta.get("role"):
+                                out_delta["role"] = delta["role"]
+                            if delta.get("reasoning_content"):
+                                r_txt = str(delta["reasoning_content"])
+                                reasoning_parts.append(r_txt)
+                                out_delta["reasoning_content"] = r_txt
+                            elif delta.get("reasoning"):
+                                r_txt = str(delta["reasoning"])
+                                reasoning_parts.append(r_txt)
+                                out_delta["reasoning_content"] = r_txt
+
+                            if delta.get("content"):
+                                c_txt = str(delta["content"])
+                                content_parts.append(c_txt)
+                                if hold_tool_tags:
+                                    pending_content += c_txt
+                                    emit_now, pending_content = _split_safe_sse_content_for_tags(
+                                        pending_content
+                                    )
+                                    if emit_now:
+                                        emitted_content_parts.append(emit_now)
+                                        out_delta["content"] = emit_now
+                                else:
+                                    emitted_content_parts.append(c_txt)
+                                    out_delta["content"] = c_txt
+
+                            # Buffer delta.tool_calls per round so tool_guard validates/clamps/blocks BEFORE emission!
+                            if isinstance(delta.get("tool_calls"), list):
+                                for dt in delta["tool_calls"]:
+                                    if not isinstance(dt, dict):
+                                        continue
+                                    tidx = int(dt.get("index", 0) or 0)
+                                    slot = tool_calls_map.setdefault(
+                                        tidx,
+                                        {
+                                            "id": "",
+                                            "type": str(dt.get("type") or "function"),
+                                            "function": {"name": "", "arguments": ""},
+                                        },
+                                    )
+                                    if dt.get("id"):
+                                        slot["id"] = str(dt["id"])
+                                    fn = dt.get("function") or {}
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            slot["function"]["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            slot["function"]["arguments"] += str(fn["arguments"])
+
+                            # Stream safe reasoning/prose deltas immediately with ZERO buffering delay
+                            if out_delta:
+                                out_evt = {
+                                    "id": last_cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": last_created,
+                                    "model": last_model,
+                                    "choices": [{"index": 0, "delta": out_delta, "finish_reason": None}],
+                                }
+                                await _write_client_bytes(
+                                    f"data: {json.dumps(out_evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                                )
+
+                        if not sse_resp.saw_done and round_finish is None:
+                            raise ConnectionError(
+                                "Truncated upstream SSE stream (missing [DONE] and finish_reason)"
+                            )
+
+                        self.backend_pool.release_node(node.node_id, success=True, node_ref=node)
+                        node_released = True
+
+                        acc_msg: Dict[str, Any] = {
+                            "role": "assistant",
+                            "content": "".join(content_parts),
+                        }
+                        if reasoning_parts:
+                            acc_msg["reasoning_content"] = "".join(reasoning_parts)
+                        if tool_calls_map:
+                            acc_msg["tool_calls"] = [
+                                tool_calls_map[k] for k in sorted(tool_calls_map.keys())
+                            ]
+                        effective_finish = round_finish or "stop"
+                        last_finish_reason = effective_finish
+                        last_round_emitted_content = "".join(emitted_content_parts)
+                        final_resp_obj = {
+                            "id": last_cid,
+                            "object": "chat.completion",
+                            "created": last_created,
+                            "model": last_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": acc_msg,
+                                    "finish_reason": effective_finish,
+                                }
+                            ],
+                        }
+                except (_ClientDisconnectError, asyncio.CancelledError):
+                    if not node_released:
+                        self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
+                        node_released = True
+                    return False
+                except Exception as exc:
+                    if not node_released:
+                        self.backend_pool.release_node(
+                            node.node_id,
+                            success=False,
+                            error=type(exc).__name__,
+                            node_ref=node,
+                        )
+                        node_released = True
+                    if headers_sent:
+                        return await _emit_midstream_error(exc)
+                    raise
+                finally:
+                    await sse_resp.aclose()
+                    if not node_released:
+                        self.backend_pool.release_node_cancelled(node.node_id, node_ref=node)
+
+            # Non-SSE JSON fallback (e.g. non-streaming mock or server)
+            if non_sse_json is not None:
+                resp_obj = non_sse_json
+                non_sse_json = None
+                for _sub in range(max_rounds - round_idx):
+                    ch0 = (resp_obj.get("choices") or [{}])[0]
+                    asst_m = ch0.get("message") or {} if isinstance(ch0, dict) else {}
+                    sq, stc_id = _extract_web_search_call(asst_m)
+                    if not sq:
+                        break
+                    norm_sq = " ".join(sq.lower().split())
+                    if norm_sq in seen_turn_queries:
+                        break
+                    seen_turn_queries.add(norm_sq)
+                    web_res = await self.web_gateway.search(sq, force_offline=force_offline)
+                    web_results.append(web_res)
+                    asst_hist: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": str(asst_m.get("content") or ""),
+                    }
+                    if isinstance(asst_m.get("tool_calls"), list) and asst_m["tool_calls"]:
+                        asst_hist["tool_calls"] = asst_m["tool_calls"]
+                    working_messages.append(asst_hist)
+                    tool_payload = (
+                        web_res.evidence_xml
+                        if web_res.evidence_xml
+                        else json.dumps(
+                            {
+                                "status": web_res.status,
+                                "circuit_state": web_res.circuit_state,
+                                "note": "Web search unavailable; answer cleanly using verified local knowledge.",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    tool_hist: Dict[str, Any] = {"role": "tool", "name": "web_search", "content": tool_payload}
+                    if stc_id:
+                        tool_hist["tool_call_id"] = stc_id
+                    working_messages.append(tool_hist)
+                    backend_payload["messages"] = working_messages
+                    backend_payload["stream"] = False
+                    async with llm_sem:
+                        resp_obj, served_node, upstream_model, _ = await self._call_backend_chat_with_model(
+                            backend_payload
+                        )
+                final_resp_obj = resp_obj
+                break
+
+            # Live SSE round finished: check if upstream ended with internal web_search call
+            if round_idx < max_rounds and not force_offline and final_resp_obj is not None:
+                ch0 = (final_resp_obj.get("choices") or [{}])[0]
+                asst_m = ch0.get("message") or {} if isinstance(ch0, dict) else {}
+                sq, stc_id = _extract_web_search_call(asst_m)
+                if sq:
+                    norm_sq = " ".join(sq.lower().split())
+                    if norm_sq not in seen_turn_queries:
+                        seen_turn_queries.add(norm_sq)
+                        web_res = await self.web_gateway.search(sq, force_offline=force_offline)
+                        web_results.append(web_res)
+                        asst_hist = {
+                            "role": "assistant",
+                            "content": str(asst_m.get("content") or ""),
+                        }
+                        if isinstance(asst_m.get("tool_calls"), list) and asst_m["tool_calls"]:
+                            asst_hist["tool_calls"] = asst_m["tool_calls"]
+                        working_messages.append(asst_hist)
+                        tool_payload = (
+                            web_res.evidence_xml
+                            if web_res.evidence_xml
+                            else json.dumps(
+                                {
+                                    "status": web_res.status,
+                                    "circuit_state": web_res.circuit_state,
+                                    "note": "Web search unavailable; answer cleanly using verified local knowledge.",
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        tool_hist = {"role": "tool", "name": "web_search", "content": tool_payload}
+                        if stc_id:
+                            tool_hist["tool_call_id"] = stc_id
+                        working_messages.append(tool_hist)
+                        continue
+            break
+
+        if final_resp_obj is None:
+            final_resp_obj = {
+                "id": last_cid,
+                "object": "chat.completion",
+                "created": last_created,
+                "model": last_model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+            }
+
+        final_resp_obj, tool_guard_meta, tool_guard_hdr = normalize_and_guard_tool_calls(
+            final_resp_obj,
+            req_body,
+            block_destructive=self.config.block_destructive_tool_calls,
+        )
+        if tool_guard_meta.get("flagged_destructive"):
+            await asyncio.to_thread(
+                self.store.log_audit,
+                "tool_guard_destructive_flagged",
+                {
+                    "flagged": tool_guard_meta["flagged_destructive"],
+                    "blocked": tool_guard_meta.get("blocked_destructive", []),
+                    "context_bucket": context_bucket,
+                },
+            )
+
+        collab_report.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        final_obj, resp_headers = self._apply_notification_mode(
+            response_obj=final_resp_obj,
+            web_results=web_results,
+            kb_hits=len(experiences),
+            context_bucket=context_bucket,
+            arm_id=arm.arm_id,
+            backend_node=served_node,
+            collab_report=collab_report,
+            tool_guard_meta=tool_guard_meta,
+            tool_guard_header=tool_guard_hdr,
+            force_offline=force_offline,
+            upstream_model=upstream_model,
+        )
+
+        self.bandit.record_outcome(
+            context_bucket=context_bucket,
+            arm_id=arm.arm_id,
+            outcome_score=0.25,
+            latency_ms=collab_report.elapsed_ms,
+        )
+
+        if cache_eligible and self.config.response_cache_ttl_s > 0:
+            await asyncio.to_thread(
+                self.store.put_response_cache,
+                cache_key,
+                user_prompt,
+                effort,
+                kb_version,
+                {"body": final_obj, "headers": resp_headers},
+                self.config.response_cache_ttl_s,
+            )
+
+        if allow_prefetch and not force_offline:
+            wm = await asyncio.to_thread(self.store.check_resource_watermarks)
+            if not wm["ram_pressure_active"] and not wm["disk_growth_frozen"]:
+                ans_text = ""
+                ch0 = (final_obj.get("choices") or [{}])[0]
+                if isinstance(ch0, dict):
+                    ans_text = str((ch0.get("message") or {}).get("content") or "")
+                for p_task in self.prefetcher.maybe_schedule(
+                    user_prompt=user_prompt,
+                    assistant_answer=ans_text,
+                    active_requests=self._active_requests,
+                ):
+                    self._track_task(p_task)
+
+        if headers_sent:
+            try:
+                guarded_ch0 = (final_obj.get("choices") or [{}])[0]
+                guarded_msg = guarded_ch0.get("message") or {} if isinstance(guarded_ch0, dict) else {}
+                guarded_content = (
+                    str(guarded_msg.get("content") or "")
+                    if guarded_msg.get("content") is not None
+                    else ""
+                )
+                guarded_tcs = (
+                    guarded_msg.get("tool_calls")
+                    if isinstance(guarded_msg.get("tool_calls"), list)
+                    else []
+                )
+                guarded_finish = (
+                    str(guarded_ch0.get("finish_reason") or last_finish_reason)
+                    if isinstance(guarded_ch0, dict)
+                    else last_finish_reason
+                )
+
+                # Emit any held/post-guard content tail (e.g. fenced <tool_call>, block notice, hybrid_badge)
+                tail_content = ""
+                if guarded_content:
+                    if not last_round_emitted_content:
+                        tail_content = guarded_content
+                    elif guarded_content.startswith(last_round_emitted_content):
+                        tail_content = guarded_content[len(last_round_emitted_content):]
+                    else:
+                        stripped_emit = last_round_emitted_content.rstrip()
+                        if stripped_emit and guarded_content.startswith(stripped_emit):
+                            tail_content = guarded_content[len(stripped_emit):].lstrip("\r\n")
+                        elif not last_round_emitted_content.startswith(guarded_content):
+                            tail_content = "\n\n" + guarded_content
+
+                if tail_content:
+                    tail_evt = {
+                        "id": last_cid,
+                        "object": "chat.completion.chunk",
+                        "created": last_created,
+                        "model": last_model,
+                        "choices": [{"index": 0, "delta": {"content": tail_content}, "finish_reason": None}],
+                    }
+                    await _write_client_bytes(
+                        f"data: {json.dumps(tail_evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
+
+                # Emit validated / clamped / normalized tool_calls AFTER tool_guard ran
+                for tc_idx, tc in enumerate(guarded_tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    delta_tc: Dict[str, Any] = {
+                        "index": tc_idx,
+                        "type": str(tc.get("type") or "function"),
+                        "function": {
+                            "name": str(fn.get("name") or ""),
+                            "arguments": str(fn.get("arguments") or "{}"),
+                        },
+                    }
+                    if tc.get("id"):
+                        delta_tc["id"] = str(tc["id"])
+                    tc_evt = {
+                        "id": last_cid,
+                        "object": "chat.completion.chunk",
+                        "created": last_created,
+                        "model": last_model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [delta_tc]}, "finish_reason": None}],
+                    }
+                    await _write_client_bytes(
+                        f"data: {json.dumps(tc_evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
+
+                final_chunk = {
+                    "id": last_cid,
+                    "object": "chat.completion.chunk",
+                    "created": last_created,
+                    "model": last_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": guarded_finish}],
+                    "modelbank_meta": final_obj.get("modelbank_meta"),
+                }
+                await _write_client_bytes(
+                    f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8")
+                )
+            except _ClientDisconnectError:
+                return False
+        else:
+            await self._send_sse_completion(
+                writer,
+                final_obj,
+                extra_headers={**cors_hdrs, **resp_headers, "X-ModelBank-Streaming": "json_fallback"},
+            )
+        return False
 
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1830,6 +3456,7 @@ class ModelBankServer:
                     )
                     break
 
+                max_req_bytes = int(self.config.max_request_bytes)
                 cl_int: Optional[int] = None
                 if content_length_values:
                     uniq_cl = set(content_length_values)
@@ -1845,11 +3472,11 @@ class ModelBankServer:
                         )
                         break
                     cl_int = int(cl_str)
-                    if cl_int > MAX_REQ_BYTES:
+                    if cl_int > max_req_bytes:
                         await self._send_http_response(
                             writer,
                             413,
-                            {"error": {"message": f"Request exceeds {MAX_REQ_BYTES} byte limit"}},
+                            {"error": {"message": f"Request exceeds {max_req_bytes} byte limit"}},
                         )
                         break
 
@@ -1873,7 +3500,7 @@ class ModelBankServer:
                 try:
                     if use_chunked:
                         raw_body = await asyncio.wait_for(
-                            _read_chunked_body(reader, max_bytes=MAX_REQ_BYTES),
+                            _read_chunked_body(reader, max_bytes=max_req_bytes),
                             timeout=HTTP_READ_TIMEOUT_S,
                         )
                     elif cl_int is not None and cl_int > 0:
@@ -1931,6 +3558,39 @@ class ModelBankServer:
                         break
                     continue
 
+                # Anti-CSRF guard for localhost mutating /v1/modelbank/* control-plane endpoints
+                if path.startswith("/v1/modelbank/") and method in ("POST", "DELETE"):
+                    if method == "POST" and raw_body:
+                        ctype_hdr = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if ctype_hdr != "application/json":
+                            await self._send_http_response(
+                                writer,
+                                415,
+                                {"error": {"message": "Unsupported Media Type: Content-Type must be application/json"}},
+                                extra_headers=cors_hdrs,
+                                keep_alive=keep_alive,
+                            )
+                            if not keep_alive:
+                                break
+                            continue
+                    req_origin = (headers.get("origin") or "").strip()
+                    if req_origin and "Access-Control-Allow-Origin" not in cors_hdrs:
+                        # Always block cross-origin mutating requests when no admin key is set (drive-by localhost CSRF),
+                        # and always block cross-origin requests to /v1/modelbank/runtime/* once auth passes (unauth -> 401).
+                        if (not self.config.admin_api_key) or (
+                            path.startswith("/v1/modelbank/runtime/") and self._check_admin_auth(headers)
+                        ):
+                            await self._send_http_response(
+                                writer,
+                                403,
+                                {"error": {"message": "Forbidden: cross-origin mutating request blocked"}},
+                                extra_headers=cors_hdrs,
+                                keep_alive=keep_alive,
+                            )
+                            if not keep_alive:
+                                break
+                            continue
+
                 # Parse JSON body ONCE per request
                 parsed_body: Optional[Dict[str, Any]] = None
                 parse_error: Optional[str] = None
@@ -1957,6 +3617,18 @@ class ModelBankServer:
                         status_code = 400
                         extra_hdrs = {}
                         resp_payload = {"error": {"message": parse_error}}
+                    elif wants_stream and parsed_body is not None:
+                        try:
+                            cont = await self._handle_streaming_chat(
+                                writer, parsed_body, cors_hdrs, keep_alive
+                            )
+                            if not cont:
+                                break
+                            continue
+                        except ValueError as exc:
+                            status_code = 400
+                            extra_hdrs = {}
+                            resp_payload = {"error": {"message": str(exc)}}
                     else:
                         status_code, extra_hdrs, resp_payload = await self._dispatch(
                             method, path, query_params, parsed_body or {}, headers
@@ -1980,12 +3652,6 @@ class ModelBankServer:
                     self._active_requests -= 1
 
                 merged_hdrs = {**cors_hdrs, **extra_hdrs}
-                if wants_stream and status_code == 200:
-                    await self._send_sse_completion(
-                        writer, resp_payload, extra_headers=merged_hdrs
-                    )
-                    break
-
                 await self._send_http_response(
                     writer,
                     status_code,
@@ -2032,12 +3698,190 @@ class ModelBankServer:
                 },
             )
 
+        if method == "GET" and path == "/v1/models":
+            return await self.handle_list_models()
+
         if method == "GET" and path == "/v1/modelbank/status":
             status_payload = await asyncio.to_thread(self.get_status_payload)
             return (
                 200,
                 {"X-ModelBank-Mode": self.config.notification_mode},
                 status_payload,
+            )
+
+        if method == "GET" and path == "/v1/modelbank/hardware":
+            is_admin = self._check_admin_auth(hdrs)
+            force_refresh = (
+                str((query_params.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+                and is_admin
+            )
+            plan = await asyncio.to_thread(
+                self.runtime_manager.get_hardware_plan,
+                force_refresh=force_refresh,
+            )
+            rt_status = await asyncio.to_thread(self.runtime_manager.status)
+            if self.config.admin_api_key and not is_admin:
+                rt_status = dict(rt_status)
+                rt_status["logs_tail"] = []
+                rt_status["command"] = ""
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "hardware": plan.to_dict(),
+                    "runtime": rt_status,
+                },
+            )
+
+        if method == "GET" and path == "/v1/modelbank/runtime/status":
+            is_admin = self._check_admin_auth(hdrs)
+            rt_status = await asyncio.to_thread(self.runtime_manager.status)
+            if self.config.admin_api_key and not is_admin:
+                rt_status = dict(rt_status)
+                rt_status["logs_tail"] = []
+                rt_status["command"] = ""
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "runtime": rt_status},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/runtime/start":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_tier = body.get("tier_id", "auto")
+            raw_mp = body.get("model_path", "")
+            raw_mm = body.get("mmproj_path", "")
+            if raw_tier is not None and not isinstance(raw_tier, str):
+                return 400, {}, {"error": {"message": "'tier_id' must be a string"}}
+            if raw_mp is not None and not isinstance(raw_mp, str):
+                return 400, {}, {"error": {"message": "'model_path' must be a string"}}
+            if raw_mm is not None and not isinstance(raw_mm, str):
+                return 400, {}, {"error": {"message": "'mmproj_path' must be a string"}}
+            tier_id = (raw_tier or "auto").strip()
+            model_path = (raw_mp or "").strip()
+            mmproj_path = (raw_mm or "").strip()
+            raw_port = body.get("port", 8000)
+            raw_ctx = body.get("context_length")
+            if isinstance(raw_port, bool) or isinstance(raw_ctx, bool):
+                return 400, {}, {"error": {"message": "Boolean values are not valid for 'port' or 'context_length'"}}
+            try:
+                pref_port = int(raw_port)
+                ctx_override = int(raw_ctx) if raw_ctx not in (None, "") else None
+            except (TypeError, ValueError):
+                return 400, {}, {"error": {"message": "Invalid integer for 'port' or 'context_length'"}}
+            if not (1024 <= pref_port <= 65535):
+                return 400, {}, {"error": {"message": "'port' must be in range [1024, 65535]"}}
+            if ctx_override is not None and not (2048 <= ctx_override <= 1048576):
+                return 400, {}, {"error": {"message": "'context_length' must be in range [2048, 1048576]"}}
+
+            async with self._get_managed_lifecycle_lock():
+                try:
+                    rt_status = await asyncio.to_thread(
+                        self.runtime_manager.start,
+                        tier_id=tier_id,
+                        preferred_port=pref_port,
+                        model_path=model_path,
+                        mmproj_path=mmproj_path,
+                        context_length=ctx_override,
+                    )
+                except FileNotFoundError as exc:
+                    return 404, {}, {"error": {"message": str(exc)}}
+                except ValueError as exc:
+                    return 400, {}, {"error": {"message": str(exc)}}
+                except Exception as exc:
+                    return 500, {}, {"error": {"message": f"Failed to start managed runtime: {exc}"}}
+
+                backend_url = str(rt_status.get("backend_url") or "")
+                backend_type = str(rt_status.get("backend_type") or "llama.cpp")
+                expected_pid = rt_status.get("pid")
+                expected_port = rt_status.get("port")
+                if backend_url and rt_status.get("running"):
+                    node_id = f"managed-{rt_status.get('tier_id') or 'local'}"
+                    existing_node = self.backend_pool.get_node(node_id)
+                    same_live_node = (
+                        self._managed_node_id == node_id
+                        and existing_node is not None
+                        and existing_node.base_url == backend_url
+                    )
+                    if not same_live_node:
+                        if self._managed_watch_task is not None and not self._managed_watch_task.done():
+                            self._managed_watch_task.cancel()
+                            self._managed_watch_task = None
+                        old_node_id = self._managed_node_id
+                        if old_node_id and old_node_id != node_id and self.backend_pool.get_node(old_node_id) is not None:
+                            try:
+                                await self.backend_pool.drain_and_remove_node(old_node_id, timeout_s=2.0)
+                            except KeyError:
+                                pass
+                        node = BackendNode(
+                            node_id=node_id,
+                            base_url=backend_url,
+                            backend_type=backend_type,
+                            weight=10.0,
+                            max_concurrent=max(4, self.config.max_concurrent_llm),
+                            enabled=True,
+                            allow_private=True,
+                        )
+                        self.backend_pool.add_node(node, replace=True)
+                        self._managed_node_id = node_id
+
+                        async def _watch_and_probe(
+                            n: BackendNode,
+                            pid_val: Optional[int],
+                            port_val: Optional[int],
+                        ) -> None:
+                            try:
+                                ok = await self.runtime_manager.wait_until_ready(
+                                    timeout_s=180.0,
+                                    expected_pid=pid_val,
+                                    expected_port=port_val,
+                                )
+                                if ok and self._managed_node_id == n.node_id and self.backend_pool.get_node(n.node_id) is n:
+                                    await self._probe_node_models(n, force=True)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+
+                        watch_task = self._track_task(
+                            asyncio.create_task(_watch_and_probe(node, expected_pid, expected_port))
+                        )
+                        self._managed_watch_task = watch_task
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "starting", "runtime": rt_status},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/runtime/stop":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            async with self._get_managed_lifecycle_lock():
+                if self._managed_watch_task is not None and not self._managed_watch_task.done():
+                    self._managed_watch_task.cancel()
+                self._managed_watch_task = None
+                old_node_id = self._managed_node_id
+                self._managed_node_id = None
+                if old_node_id and self.backend_pool.get_node(old_node_id) is not None:
+                    try:
+                        await self.backend_pool.drain_and_remove_node(old_node_id, timeout_s=2.0)
+                    except KeyError:
+                        pass
+                rt_status = await asyncio.to_thread(self.runtime_manager.stop, 5.0)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "stopped", "runtime": rt_status},
             )
 
         if method == "GET" and path == "/v1/modelbank/collaborator":

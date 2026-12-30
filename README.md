@@ -58,10 +58,36 @@ irm https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/instal
 ```
 
 ```bash
+# 1-Command Universal Auto-Tuner (auto-detects 4G/8G/12G GPU, NVIDIA/AMD/AI Max+ 395/495, Apple M1-M5)
+modelbank run --dry-run   # Preview optimal hardware tier & exact MoE flags
+modelbank run             # Launch tuned local engine + ModelBank Studio in one command
+```
+
+```bash
 # Python universal wheel (zero third-party dependencies)
 pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.0.3-py3-none-any.whl
 modelbank desktop
 ```
+
+---
+
+## Universal Low-VRAM (4 GB / 8 GB / 12 GB) & Cross-Hardware Acceleration
+
+Most consumer workstations and laptops have **≤ 12 GB VRAM**. Because `ModelBank-MB1-Ultra` activates only **3B parameters per token**, ModelBank Engine (`modelbank/hardware.py` + `modelbank/runtime_manager.py`) automatically profiles your hardware and configures **MoE Spine-on-GPU Expert Offload** (`-ot per_layer_token_embd\.weight=CPU` + layer-selective `ffn_.*_exps.=CPU`, `Q8_0` KV cache, Flash Attention) or **Strata v3 4-tier streaming** — delivering fast, OOM-free local inference across every mainstream accelerator:
+
+| Hardware Class | Supported GPUs / Chips | Auto-Selected Tier & Strategy | Est. Speed |
+| :--- | :--- | :--- | :--- |
+| **4 GB Consumer GPU** | NVIDIA GTX 1650 / RTX 3050 4G · AMD RX 6500 XT (`CUDA` / `Vulkan`) | **`moe_4gb_turbo`** (`UD-IQ2_XXS`, Attention + Shared Experts + Q8 KV pinned in ~2.9 GB VRAM; PLE + routed experts on CPU) or **`strata_compact_v3`** (`15.3 GB` on 16 GB RAM) | `10–22 tok/s` |
+| **8 GB Consumer GPU** | NVIDIA RTX 3060 Ti / 4060 / 5060 · AMD RX 6600 / 7600 (`CUDA` / `Vulkan`) | **`moe_8gb_hybrid`** (`UD-Q2_K_XL`, top 12 hot MoE layers + full Attention in VRAM) | `20–40 tok/s` |
+| **12 GB Mainstream GPU** | NVIDIA RTX 3060 12G / 4070 · AMD RX 6700 XT / 7700 XT (`CUDA` / `ROCm` / `Vulkan`) | **`strata_compact_v3`** (`15.3 GB` 4-tier streaming) or **`moe_12gb_hybrid`** (`UD-Q3_K_XL`, top 20 hot MoE layers in VRAM) | `25–65 tok/s` |
+| **AMD Ryzen AI Max+ 395 / 495** | Strix Halo / Radeon 8060S (`gfx1151`, 64 / 96 / 128 GB Unified LPDDR5X) | **`gguf_ud_q4_k_xl`** (64 GB) or **`unified_studio_q6k`** (`Q6_K`, 96–128 GB, `--no-mmap` zero-copy Vulkan/ROCm unified heap, 262K ctx) | `55–105 tok/s` |
+| **Apple Silicon (M1–M5)** | Base / Pro / Max / Ultra (`16–512 GB` Unified Memory, `Metal`) | **`strata_compact_v3`** (16–32 GB) · **`gguf_ud_q4_k_xl`** (48–64 GB) · **`unified_studio_q6k`** (96 GB+, P-core pinned Metal) | `25–105 tok/s` |
+| **16–24 GB Desktop GPU** | NVIDIA RTX 4080 / 4090 / 5090 · AMD RX 7900 XTX (`CUDA` / `ROCm` / `Vulkan`) | **`gguf_ud_q4_k_xl`** (`UD-Q4_K_XL`, zero-offload on ≥40 GB or light partial offload) | `40–110 tok/s` |
+| **64–96 GB+ Server GPU** | NVIDIA H100 / H200 / RTX PRO 6000 Blackwell · AMD MI300X (`CUDA` / `ROCm`) | **`vllm_server_flagship`** (`Official 2D FP8` or `BF16` via `vLLM >= 0.36.0`) | `150–165 tok/s` |
+| **Pure CPU-Only** | x86_64 AVX2/AVX-512 & ARM64 (`≥ 16 GB RAM`) | **`strata_compact_v3`** or **`moe_4gb_turbo`** (`-ngl 0` sparse 3B-active physical-core tuned) | `6–14 tok/s` |
+
+- **Zero-Bloat Studio UX**: Streamlined left rail with **3 primary tabs** (*New Chat*, *Models & Hardware*, *Knowledge Capsule*) + collapsible *Advanced* drawer (*Storage & Cluster*, *Omni Experts*) and a **1-Click Local Engine Launcher** right inside *Models & Hardware*.
+- **Managed Control-Plane APIs**: `GET /v1/modelbank/hardware`, `GET /v1/modelbank/runtime/status`, `POST /v1/modelbank/runtime/start`, `POST /v1/modelbank/runtime/stop` (CSRF-hardened, admin-key protected, live `HotPlugBackendPool` auto-registration & graceful drain on stop).
 
 ---
 

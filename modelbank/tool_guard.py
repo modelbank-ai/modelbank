@@ -123,8 +123,96 @@ _DESTRUCTIVE_SHELL_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
 )
 
 
+_THINK_TAG_RE = re.compile(r"</?think\s*>", re.IGNORECASE)
+_CODE_OR_THINK_TOKEN_RE = re.compile(r"```|~~~|</?think\s*>", re.IGNORECASE)
+
+
 def _fenced_code_spans(text: str) -> List[Tuple[int, int]]:
     return [m.span() for m in _FENCED_CODE_RE.finditer(text or "")]
+
+
+def _scan_code_and_think_spans(
+    text: str,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Single-pass scanner over fenced code blocks and nested/orphan/unclosed <think> spans.
+
+    - Outer fenced code blocks swallow any <think> / </think> literals inside them.
+    - Inside <think>...</think>, unclosed code fences cannot escape or swallow </think>.
+    - Supports nested <think><think>...</think>...</think> via depth tracking.
+    - Supports Qwen3/Qwen4 prefilled-prompt orphan </think> (leading reasoning before first </think>).
+    """
+    src = text or ""
+    code_spans: List[Tuple[int, int]] = []
+    think_spans: List[Tuple[int, int]] = []
+    pos = 0
+    think_depth = 0
+    think_start: Optional[int] = None
+    saw_open_think = False
+    n = len(src)
+
+    while pos < n:
+        m = _CODE_OR_THINK_TOKEN_RE.search(src, pos)
+        if m is None:
+            break
+        tok = m.group(0)
+        if tok in ("```", "~~~"):
+            if think_depth == 0:
+                close_idx = src.find(tok, m.end())
+                if close_idx != -1:
+                    code_spans.append((m.start(), close_idx + len(tok)))
+                    pos = close_idx + len(tok)
+                    continue
+            pos = m.end()
+            continue
+
+        if tok.startswith("</"):
+            if think_depth > 0:
+                think_depth -= 1
+                if think_depth == 0 and think_start is not None:
+                    think_spans.append((think_start, m.end()))
+                    think_start = None
+            elif not saw_open_think:
+                # Prefilled assistant <think>\n prompt: reasoning started at index 0
+                think_spans.append((0, m.end()))
+                saw_open_think = True
+            pos = m.end()
+        else:
+            if think_depth == 0:
+                think_start = m.start()
+                saw_open_think = True
+            think_depth += 1
+            pos = m.end()
+
+    if think_depth > 0 and think_start is not None:
+        think_spans.append((think_start, n))
+    return code_spans, think_spans
+
+
+def _excluded_spans(text: str) -> List[Tuple[int, int]]:
+    """Return outer fenced code spans plus nested/orphan/unclosed <think> spans."""
+    code_spans, think_spans = _scan_code_and_think_spans(text)
+    return code_spans + think_spans
+
+
+def strip_think_spans(text: str) -> str:
+    """Remove <think>...</think> (including nested/unclosed/prefilled orphan </think>) while keeping outer code blocks."""
+    src = text or ""
+    if not src:
+        return ""
+    _, think_spans = _scan_code_and_think_spans(src)
+    if not think_spans:
+        return src
+    think_spans.sort(key=lambda sp: sp[0])
+    out: List[str] = []
+    cursor = 0
+    for start, end in think_spans:
+        if start > cursor:
+            out.append(src[cursor:start])
+        if end > cursor:
+            cursor = end
+    if cursor < len(src):
+        out.append(src[cursor:])
+    return "".join(out)
 
 
 def _in_spans(pos: int, spans: List[Tuple[int, int]]) -> bool:
@@ -204,18 +292,18 @@ def parse_xml_tool_calls(
     content: str,
     tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Extract `<tool_call>...</tool_call>` blocks (ignoring fenced code blocks) into tool_calls dicts."""
+    """Extract `<tool_call>...</tool_call>` blocks (ignoring fenced code blocks and <think> spans) into tool_calls dicts."""
     text = content or ""
     if "<tool_call>" not in text.lower():
         return [], text
 
-    code_spans = _fenced_code_spans(text)
+    excluded = _excluded_spans(text)
     schema_map = _build_tool_string_param_map(tools)
     parsed_calls: List[Dict[str, Any]] = []
     spans_to_strip: List[Tuple[int, int]] = []
 
     for match in _TOOL_CALL_BLOCK_RE.finditer(text):
-        if _in_spans(match.start(), code_spans):
+        if _in_spans(match.start(), excluded):
             continue
         inner = (match.group(1) or "").strip()
         fn_name = ""

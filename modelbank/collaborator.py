@@ -47,7 +47,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence, Tup
 from .config import VALID_COLLABORATION_MODES, ModelBankConfig
 from .evolve_loop import VisualCritiqueHelper
 from .storage import DiskEvolveStore
-from .tool_guard import parse_xml_tool_calls
+from .tool_guard import parse_xml_tool_calls, strip_think_spans
 from .web_guard import CrashProofWebGateway, WebEvidenceResult
 
 VALID_TASK_PROFILES = (
@@ -110,6 +110,30 @@ _COMPLEXITY_CUE_RE = re.compile(
     r"实现|设计|推导|证明|核验|调试|优化|重构|单测|边界条件|分步|着色器|动画",
     re.IGNORECASE,
 )
+
+
+_MULTIMODAL_CONTENT_TYPES = frozenset(
+    {"image_url", "video_url", "input_audio", "image", "video", "audio"}
+)
+
+
+def _has_multimodal_content(messages: Sequence[Dict[str, Any]]) -> bool:
+    """Return True if any message carries image/video/audio multimodal content parts."""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = str(part.get("type") or "").strip().lower()
+            if ptype in _MULTIMODAL_CONTENT_TYPES:
+                return True
+            if "image_url" in part or "video_url" in part or "input_audio" in part:
+                return True
+    return False
 
 
 def _extract_latest_user_text(messages: Union[str, Sequence[Dict[str, Any]]]) -> str:
@@ -190,7 +214,7 @@ def run_deterministic_validators(
     draft_text: str,
 ) -> Tuple[bool, List[VerifierCheck], List[str]]:
     """Run fast, zero-dependency deterministic static & structural checks on a specialist draft."""
-    text = (draft_text or "").strip()
+    text = strip_think_spans(draft_text or "").strip()
     checks: List[VerifierCheck] = []
     issues: List[str] = []
 
@@ -321,7 +345,7 @@ _FINAL_ANSWER_RE = re.compile(
 
 def extract_canonical_answer(text: str) -> str:
     """Extract normalized final answer token for multi-path consensus comparison."""
-    s = (text or "").strip()
+    s = strip_think_spans(text or "").strip()
     if not s:
         return ""
     matches = _FINAL_ANSWER_RE.findall(s)
@@ -578,9 +602,14 @@ class MultiExpertCollaborator:
     ) -> List[Dict[str, Any]]:
         updated = copy.deepcopy(messages)
         if updated and str(updated[0].get("role") or "") == "system":
-            updated[0]["content"] = (
-                f"{updated[0].get('content') or ''}\n\n{extra_system}".strip()
-            )
+            orig = updated[0].get("content")
+            if isinstance(orig, list):
+                orig.append({"type": "text", "text": extra_system})
+                updated[0]["content"] = orig
+            elif orig is None or isinstance(orig, str):
+                updated[0]["content"] = f"{orig or ''}\n\n{extra_system}".strip()
+            else:
+                updated[0]["content"] = f"{orig}\n\n{extra_system}".strip()
         else:
             updated.insert(0, {"role": "system", "content": extra_system})
         return updated
@@ -772,7 +801,7 @@ class MultiExpertCollaborator:
                 det_ok, det_checks, det_issues = run_deterministic_validators(
                     profile, draft_text
                 )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ValueError):
             raise
         except Exception:
             # Graceful single-pass fallback on Stage 1 collaboration failure
@@ -818,6 +847,41 @@ class MultiExpertCollaborator:
         if not det_ok:
             self.deterministic_failures_caught += 1
 
+        # Skip blind prose Critic & Stage-3 rewrite when multimodal media is present
+        if _has_multimodal_content(working_messages):
+            experts_invoked.append("vision_multimodal_skip_blind_critic")
+            report = CollaborationReport(
+                enabled=True,
+                mode=mode,
+                profile=profile,
+                experts_invoked=experts_invoked,
+                parallel_candidates=parallel_candidates,
+                consensus_agreed=consensus_agreed,
+                self_corrected=False,
+                verifier_checks=[c.to_dict() for c in det_checks],
+                critic_verdict="SKIPPED",
+                rounds=rounds,
+                web_citations_used=sum(len(w.snippets) for w in web_results),
+                fallback_used=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+            self.store.log_audit(
+                "multi_expert_collaboration",
+                {
+                    "profile": profile,
+                    "mode": mode,
+                    "experts_invoked": experts_invoked,
+                    "parallel_candidates": parallel_candidates,
+                    "consensus_agreed": consensus_agreed,
+                    "self_corrected": False,
+                    "critic_verdict": "SKIPPED",
+                    "rounds": rounds,
+                    "multimodal_preserved": True,
+                    "elapsed_ms": report.elapsed_ms,
+                },
+            )
+            return draft_resp, served_node, web_results, report
+
         # ------------------------------------------------------------------
         # Stage 2: Independent Critic / Verifier Expert Audit (Fenced Inputs)
         # ------------------------------------------------------------------
@@ -858,8 +922,29 @@ class MultiExpertCollaborator:
             )
 
             critic_payload = copy.deepcopy(base_payload)
-            for forbidden_k in ("tools", "tool_choice", "response_format"):
+            for forbidden_k in ("tools", "tool_choice", "response_format", "reasoning_effort"):
                 critic_payload.pop(forbidden_k, None)
+            existing_ctk = critic_payload.get("chat_template_kwargs")
+            critic_ctk = dict(existing_ctk) if isinstance(existing_ctk, dict) else {}
+            critic_ctk["reasoning_effort"] = "low"
+            critic_payload["chat_template_kwargs"] = critic_ctk
+            has_max_tokens = "max_tokens" in critic_payload and critic_payload.get("max_tokens") is not None
+            has_max_comp = "max_completion_tokens" in critic_payload and critic_payload.get("max_completion_tokens") is not None
+            if has_max_comp and not has_max_tokens:
+                critic_payload.pop("max_tokens", None)
+                try:
+                    mct_int = int(critic_payload["max_completion_tokens"])
+                except (TypeError, ValueError):
+                    mct_int = 1024
+                critic_payload["max_completion_tokens"] = min(max(256, mct_int), 1024)
+            else:
+                critic_payload.pop("max_completion_tokens", None)
+                raw_max_tok = critic_payload.get("max_tokens")
+                try:
+                    max_tok_int = int(raw_max_tok) if raw_max_tok is not None else 1024
+                except (TypeError, ValueError):
+                    max_tok_int = 1024
+                critic_payload["max_tokens"] = min(max(256, max_tok_int), 1024)
             critic_payload["temperature"] = 0.0
             critic_payload["messages"] = [
                 {

@@ -27,6 +27,14 @@ from .evolve_loop import (
     SpeculativePrefetcher,
     VisualCritiqueHelper,
 )
+from .hardware import (
+    GPUDevice,
+    HardwarePlan,
+    HardwareProfile,
+    TierOption,
+    build_hardware_plan,
+    detect_hardware,
+)
 from .omni_experts import (
     ExpertInvocationResult,
     ExpertSpec,
@@ -34,6 +42,7 @@ from .omni_experts import (
     OmniExpertRouter,
 )
 from .ram_cache import RamDiskHotCache, probe_ramdisk_availability
+from .runtime_manager import ManagedRuntimeManager
 from .storage import DiskEvolveStore
 from .tool_guard import (
     GUI_ACTION_NAMES,
@@ -51,7 +60,7 @@ from .web_guard import (
     WebEvidenceResult,
 )
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 __all__ = [
     "__version__",
@@ -70,6 +79,13 @@ __all__ = [
     "HotPlugBackendPool",
     "RamDiskHotCache",
     "probe_ramdisk_availability",
+    "GPUDevice",
+    "HardwareProfile",
+    "TierOption",
+    "HardwarePlan",
+    "detect_hardware",
+    "build_hardware_plan",
+    "ManagedRuntimeManager",
     "DiskEvolveStore",
     "PIISecretRedactor",
     "AntiPoisonSanitizer",

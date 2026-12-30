@@ -2,6 +2,17 @@
 
 All notable changes to **ModelBank** (`ModelBank Engine` + `ModelBank Studio`) are documented in this file.
 
+## [1.0.4] - 2026-12-31
+
+### Added
+- **Universal Low-VRAM (4 GB / 8 GB / 12 GB) & Cross-Hardware Auto-Detection (`modelbank/hardware.py`)**: Pure-stdlib hardware profiler supporting **NVIDIA CUDA**, **AMD ROCm & Vulkan**, **AMD Ryzen AI Max+ 395 / 495 (Strix Halo 64/96/128 GB unified APU)**, **Apple Silicon M1–M5 (Metal)**, and **CPU-only** hosts. Automatically generates MoE **Spine-on-GPU + PLE & Upper-Expert CPU Offload** flags (`-ot per_layer_token_embd\.weight=CPU` + `-ot blk\.(1[2-9]|[2-9][0-9])\.ffn_.*_exps\.=CPU`), Apple Silicon unified-memory OOM guards, Ryzen AI Max+ GTT tuning tips, and safe OS-quoted launch commands (`shlex.quote` on POSIX, PowerShell `$env:` on Windows). Verified live on NVIDIA RTX PRO 6000 Blackwell (96 GB) and Apple Silicon.
+- **One-Command Launcher & Managed Local Engine (`modelbank/runtime_manager.py`, `modelbank/cli.py`, `modelbank/server.py`)**: Added `modelbank run [--model PATH] [--tier TIER] [--context N] [--dry-run]` plus `/v1/modelbank/hardware`, `/v1/modelbank/runtime/status`, `/v1/modelbank/runtime/start`, and `/v1/modelbank/runtime/stop` endpoints with automatic live backend-pool registration, graceful drain on stop/tier switch, secret-redacted log tailing, detached `strata launch` lifecycle handling, and localhost anti-CSRF `Origin`/`Content-Type` enforcement.
+- **Streamlined Studio UI + 1-Click Local Engine Card (`modelbank/ui.py`, `assets/modelbank_theme.css`)**: Simplified sidebar into 3 clean primary views (`New Chat`, `Models & Hardware`, `Knowledge Capsule`) with a collapsible `Advanced Tools` drawer, added hardware auto-detection banner & 1-click Local Engine Start/Stop launcher, live `/v1/models` picker, `AbortController` stop-generation button, and real-time SSE passthrough (`69 ms` TTFT measured live on Blackwell).
+- **22 New Security, Hardware & Lifecycle Tests (`test_44`..`test_65`, 65/65 total PASS)**: Independently cross-audited to 0 rejects across macOS (Python 3.9+) and Linux (Python 3.13).
+
+### Fixed
+- **Studio Layout & Alignment Polish (`modelbank/ui.py`, `assets/modelbank_theme.css`)**: Fixed narrow-screen (`960px`) composer toolbar wrapping (`#send-btn` & `+` staying inline), empty-state downward popover anchoring so menus never cover the logo or input, uniform `26px` capability chip heights, symmetric composer padding, models banner badge truncation, and Python 3.13 regex escape warnings.
+
 ## [1.0.3] - 2026-12-30
 
 ### Security

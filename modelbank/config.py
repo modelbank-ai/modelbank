@@ -193,7 +193,7 @@ class ModelBankConfig:
     backend_type: str = "custom"
     backend_model: str = "ModelBank/ModelBank-MB1-Ultra"
     backend_api_key: str = ""
-    backend_timeout_s: float = 120.0
+    backend_timeout_s: float = 300.0
     backend_max_retries: int = 1
     backend_cb_failure_threshold: int = 3
     backend_cb_recovery_timeout_s: float = 15.0
@@ -209,6 +209,7 @@ class ModelBankConfig:
     )
     block_destructive_tool_calls: bool = False
     max_capsule_db_bytes: int = 512 * 1024 * 1024
+    max_request_bytes: int = 32 * 1024 * 1024
     max_concurrent_llm: int = 64
     max_concurrent_web: int = 12
     response_cache_ttl_s: int = 3600
@@ -230,7 +231,7 @@ class ModelBankConfig:
     enable_speculative_prefetch: bool = True
     prefetch_max_load_ratio: float = 0.70
     collaboration_mode: str = "auto"  # off | auto | multi_expert (Test-Time Multi-Expert Collaboration)
-    collaboration_timeout_s: float = 45.0
+    collaboration_timeout_s: float = 180.0
     collaboration_parallel_k: int = 2
     max_tool_rounds: int = 2
     searxng_url: str = ""
@@ -303,6 +304,8 @@ class ModelBankConfig:
             raise ValueError("cache TTLs must be >= 0")
         if self.max_capsule_db_bytes < 1024:
             raise ValueError("max_capsule_db_bytes must be >= 1024")
+        if self.max_request_bytes < 1024:
+            raise ValueError("max_request_bytes must be >= 1024")
         if has_control_chars(self.backend_api_key):
             raise ValueError("backend_api_key must not contain CR/LF or control characters")
         if has_control_chars(self.admin_api_key):

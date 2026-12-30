@@ -110,7 +110,7 @@ case "${1:-}" in
   --version|-V)
     exec "${PYTHON_BIN}" -m modelbank.cli version
     ;;
-  version|doctor|serve|capsule-export|capsule-import|desktop|--help|-h)
+  version|doctor|run|serve|capsule-export|capsule-import|desktop|--help|-h)
     exec "${PYTHON_BIN}" -m modelbank.cli "$@"
     ;;
 esac

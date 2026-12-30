@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import platform
 import sqlite3
 import sys
@@ -26,7 +27,9 @@ from .desktop import (
     DEFAULT_WINDOW_WIDTH,
     launch_desktop,
 )
+from .hardware import build_hardware_plan, detect_hardware
 from .ram_cache import probe_ramdisk_availability
+from .runtime_manager import ManagedRuntimeManager
 from .server import __version__, run_server
 from .storage import DiskEvolveStore
 
@@ -62,7 +65,7 @@ def run_doctor(
     with tempfile.TemporaryDirectory(prefix="modelbank_doc_") as td:
         probe_db = (
             target_dir / ".modelbank_doctor_probe.sqlite3"
-            if target_dir.exists()
+            if (target_dir.exists() and os.access(target_dir, os.W_OK))
             else Path(td) / "probe.sqlite3"
         )
         store = DiskEvolveStore(db_path=probe_db)
@@ -83,6 +86,9 @@ def run_doctor(
                     except OSError:
                         pass
 
+    hw_plan = build_hardware_plan(detect_hardware())
+    hw_prof = hw_plan.profile
+
     report: Dict[str, Any] = {
         "engine": "ModelBank",
         "version": __version__,
@@ -94,6 +100,7 @@ def run_doctor(
         "sqlite_fts5_enabled": fts5_ok,
         "ramdisk": ramdisk_info,
         "watermarks": watermarks,
+        "hardware": hw_plan.to_dict(),
         "status": "ok" if py_ok else "warn",
     }
 
@@ -108,11 +115,22 @@ def run_doctor(
     )
     ssd_state = "FROZEN (below floor)" if watermarks["disk_growth_frozen"] else "HEALTHY"
     ram_state = "PRESSURE (auto-shrink)" if watermarks["ram_pressure_active"] else "HEALTHY"
+    gpu_summary = (
+        f"{hw_prof.gpus[0].name} ({hw_prof.effective_vram_gb:.1f} GB · {hw_prof.primary_accelerator.upper()})"
+        if hw_prof.gpus
+        else f"CPU-Only ({hw_prof.physical_cores} physical cores)"
+    )
+    runtimes_str = ", ".join(sorted(hw_prof.installed_runtimes.keys())) or "none detected (install llama.cpp or strata)"
 
-    print(f"ModelBank Engine v{__version__} Environment Doctor")
-    print("=" * 58)
+    print(f"ModelBank Engine v{__version__} Environment & Hardware Doctor")
+    print("=" * 64)
     print(f"  Python Runtime   : {py_ver} ({'OK >= 3.9' if py_ok else 'UNSUPPORTED < 3.9'})")
     print(f"  Dependencies     : Pure Python stdlib (0 third-party packages)")
+    print(f"  CPU / RAM        : {hw_prof.cpu_brand} ({hw_prof.physical_cores}P cores) | {hw_prof.total_ram_gb:.1f} GB RAM")
+    print(f"  Accelerator      : {gpu_summary}")
+    print(f"  Hardware Class   : {hw_plan.hardware_class} -> {hw_plan.recommended_tier.label}")
+    print(f"  MoE Offload Mode : {hw_plan.recommended_tier.moe_offload_mode} (est. {hw_plan.recommended_tier.estimated_tok_s})")
+    print(f"  Local Runtimes   : {runtimes_str}")
     print(f"  SQLite Engine    : {sqlite_ver} | WAL=enabled | FTS5={'enabled' if fts5_ok else 'fallback-BM25'}")
     print(f"  Tier-0 RAMDisk   : {ram_badge}")
     print(
@@ -123,14 +141,15 @@ def run_doctor(
         f"  Host SSD Headroom: {watermarks['disk_free_pct']:.1f}% / {watermarks['disk_free_gb']:.1f} GB free "
         f"(floor >= {watermarks['min_free_disk_pct']:.1f}% or {watermarks['min_free_disk_gb']:.1f} GB) [{ssd_state}]"
     )
-    print("=" * 58)
+    print("=" * 64)
+    print(f"  Recommended Cmd  : {hw_plan.recommended_tier.to_dict(os_name=hw_prof.os_name)['command_str']}")
     return 0 if py_ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modelbank",
-        description="ModelBank Engine v1.0.3 — Zero-Dependency, Crash-Proof, 4-Tier Self-Evolving Serving Engine",
+        description="ModelBank Engine v1.0.4 — Zero-Dependency, Universal Low-VRAM & Cross-Hardware Self-Evolving Serving Engine",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -232,6 +251,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--width", type=int, default=DEFAULT_WINDOW_WIDTH, help="Desktop window width (default: 1440)")
     p_desk.add_argument("--height", type=int, default=DEFAULT_WINDOW_HEIGHT, help="Desktop window height (default: 900)")
 
+    # modelbank run (1-command auto-hardware launcher for 4G/8G/12G, NVIDIA/AMD/AI-Max-395/495, Apple Silicon!)
+    p_run = sub.add_parser(
+        "run",
+        help="Auto-detect GPU/VRAM/Unified RAM (4G/8G/12G/AI Max+ 395/495/Apple M) and launch ModelBank-MB1-Ultra + Studio in one command",
+    )
+    p_run.add_argument(
+        "--tier",
+        default="auto",
+        help="Hardware tier (auto | moe_4gb_turbo | moe_8gb_hybrid | moe_12gb_hybrid | strata_compact_v3 | gguf_ud_q4_k_xl | unified_studio_q6k | vllm_server_flagship)",
+    )
+    p_run.add_argument("--model-path", default="", help="Optional local .gguf/.strata model file path")
+    p_run.add_argument("--mmproj-path", default="", help="Optional local mmproj-BF16.gguf vision projector path")
+    p_run.add_argument("--port", type=int, default=DEFAULT_DESKTOP_PORT, help="ModelBank Studio port (default: 8088)")
+    p_run.add_argument("--backend-port", type=int, default=8000, help="Local inference engine port (default: 8000)")
+    p_run.add_argument("--context", type=int, default=None, help="Optional context length override")
+    p_run.add_argument("--mode", choices=VALID_NOTIFICATION_MODES, default="silent_audited", help="WebGuard network mode")
+    p_run.add_argument("--collaboration-mode", choices=VALID_COLLABORATION_MODES, default="auto", help="Multi-expert mode")
+    p_run.add_argument("--no-browser", action="store_true", help="Do not open Studio desktop window")
+    p_run.add_argument("--dry-run", action="store_true", help="Print detected hardware plan and exact command without launching")
+
     # modelbank doctor
     p_doc = sub.add_parser(
         "doctor",
@@ -274,6 +313,101 @@ def main(argv: Optional[List[str]] = None) -> int:
             width=args.width,
             height=args.height,
         )
+
+    if args.command == "run":
+        from .hardware import format_shell_command
+
+        plan = build_hardware_plan(
+            detect_hardware(),
+            backend_port=args.backend_port,
+            model_path=args.model_path,
+            mmproj_path=args.mmproj_path,
+        )
+        chosen = plan.recommended_tier
+        if args.tier and args.tier != "auto":
+            matched = [t for t in plan.all_tiers if t.tier_id == args.tier]
+            if not matched:
+                print(f"[ModelBank] Unknown --tier {args.tier!r}. Available: {[t.tier_id for t in plan.all_tiers]}", file=sys.stderr)
+                return 2
+            chosen = matched[0]
+        else:
+            # Mirror ManagedRuntimeManager auto selection (extension + installed binary fallback) for accurate --dry-run output
+            fit_rank = {"optimal": 0, "good": 1, "tight": 2, "incompatible": 9}
+            eng_bin = {"llama.cpp": "llama-server", "strata": "strata", "vllm": "vllm"}
+            pref_eng = ""
+            if args.model_path:
+                low_mp = args.model_path.lower()
+                if low_mp.endswith(".gguf"):
+                    pref_eng = "llama.cpp"
+                elif low_mp.endswith(".strata"):
+                    pref_eng = "strata"
+            if pref_eng and chosen.engine != pref_eng:
+                cands = [t for t in plan.all_tiers if t.engine == pref_eng and t.fit != "incompatible"]
+                if cands:
+                    cands.sort(key=lambda t: (fit_rank.get(t.fit, 5), -t.min_vram_gb))
+                    chosen = cands[0]
+            if eng_bin.get(chosen.engine, "") not in plan.profile.installed_runtimes:
+                runnable = [
+                    t for t in plan.all_tiers
+                    if t.fit != "incompatible"
+                    and (not pref_eng or t.engine == pref_eng)
+                    and eng_bin.get(t.engine, "") in plan.profile.installed_runtimes
+                ]
+                if runnable:
+                    runnable.sort(key=lambda t: (fit_rank.get(t.fit, 5), -t.min_vram_gb))
+                    chosen = runnable[0]
+
+        preview_argv = list(chosen.command_argv)
+        preview_ctx = chosen.context_length
+        if args.context is not None:
+            preview_ctx = max(2048, min(1048576, int(args.context)))
+            flag = "-c" if chosen.engine == "llama.cpp" else ("--context" if chosen.engine == "strata" else "--max-model-len")
+            if flag in preview_argv and preview_argv.index(flag) + 1 < len(preview_argv):
+                preview_argv[preview_argv.index(flag) + 1] = str(preview_ctx)
+            else:
+                preview_argv.extend([flag, str(preview_ctx)])
+
+        print(f"ModelBank One-Click Auto-Tuner (v{__version__})")
+        print(f"  Hardware : {plan.headline}")
+        print(f"  Selected : {chosen.label} ({chosen.estimated_tok_s}, ctx={preview_ctx})")
+        print(f"  MoE Mode : {chosen.moe_offload_mode}" + (f" ({chosen.moe_offload_regex})" if chosen.moe_offload_regex else ""))
+        print(f"  Command  : {format_shell_command(preview_argv, chosen.env_vars, os_name=plan.profile.os_name)}")
+        if args.dry_run:
+            return 0
+        mgr = ManagedRuntimeManager()
+        backend_url = None
+        backend_type = None
+        try:
+            rt = mgr.start(
+                tier_id=args.tier if args.tier else "auto",
+                preferred_port=args.backend_port,
+                model_path=args.model_path,
+                mmproj_path=args.mmproj_path,
+                context_length=args.context,
+            )
+            backend_url = rt["backend_url"]
+            backend_type = rt["backend_type"]
+            print(f"[ModelBank] Launched local {rt['tier_id']} (PID {rt['pid']}) -> {backend_url}")
+        except FileNotFoundError as exc:
+            print(f"[ModelBank] {exc}")
+            print("[ModelBank] Opening ModelBank Studio anyway so you can copy the tuned command or connect a remote backend.")
+        except (ValueError, RuntimeError) as exc:
+            print(f"[ModelBank] Launch error: {exc}", file=sys.stderr)
+            return 2
+        try:
+            return launch_desktop(
+                host=DEFAULT_DESKTOP_HOST,
+                port=args.port,
+                max_port=DEFAULT_DESKTOP_MAX_PORT,
+                open_browser=not args.no_browser,
+                backend_url=backend_url,
+                backend_type=backend_type,
+                notification_mode=args.mode,
+                collaboration_mode=args.collaboration_mode,
+                allow_reuse=(backend_url is None),
+            )
+        finally:
+            mgr.stop(timeout_s=4.0)
 
     if args.command == "doctor":
         return run_doctor(

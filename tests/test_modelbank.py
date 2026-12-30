@@ -1,4 +1,4 @@
-"""Comprehensive 43-test live end-to-end verification, security & chaos suite for ModelBank v1.0.3."""
+"""Comprehensive 65-test live end-to-end verification, universal hardware, security & chaos suite for ModelBank v1.0.4."""
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ async def http_request_raw(
     path: str,
     payload: Optional[Dict[str, Any]] = None,
     timeout_s: float = 10.0,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     body = (
         json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -67,6 +68,8 @@ async def http_request_raw(
         "Accept: */*",
         "Connection: close",
     ]
+    for hk, hv in (extra_headers or {}).items():
+        hdrs.append(f"{hk}: {hv}")
     if payload is not None:
         hdrs.append("Content-Type: application/json")
         hdrs.append(f"Content-Length: {len(body)}")
@@ -114,9 +117,10 @@ async def http_request_json(
     path: str,
     payload: Optional[Dict[str, Any]] = None,
     timeout_s: float = 10.0,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
     status, resp_hdrs, rb = await http_request_raw(
-        host, port, method, path, payload=payload, timeout_s=timeout_s
+        host, port, method, path, payload=payload, timeout_s=timeout_s, extra_headers=headers
     )
     return status, resp_hdrs, json.loads(rb.decode("utf-8"))
 
@@ -170,6 +174,9 @@ class MockLLMBackendServer:
             req_line = await reader.readline()
             if not req_line:
                 return
+            req_parts = req_line.decode("latin-1").strip().split(" ", 2)
+            req_method = req_parts[0].upper() if req_parts else "POST"
+            req_path = req_parts[1] if len(req_parts) >= 2 else "/"
             headers: Dict[str, str] = {}
             while True:
                 line = await reader.readline()
@@ -179,6 +186,17 @@ class MockLLMBackendServer:
                 if ":" in decoded:
                     k, v = decoded.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
+            if req_method == "GET" and req_path.startswith("/v1/models"):
+                models_body = json.dumps({"object": "list", "data": []}).encode("utf-8")
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(models_body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("utf-8")
+                writer.write(head + models_body)
+                await writer.drain()
+                return
             cl = int(headers.get("content-length", "0"))
             raw = await reader.readexactly(cl) if cl > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
@@ -2821,10 +2839,10 @@ class TestModelBankEngine(unittest.TestCase):
                 )
                 self.assertEqual(st_neg_cl, 400)
 
-                # Oversized chunk header (> 4 MB) -> 413
+                # Oversized chunk header (> 32 MB) -> 413
                 st_big_chunk = await _send_raw_bytes(
                     host, port,
-                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n500001\r\n",
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2000001\r\n",
                 )
                 self.assertEqual(st_big_chunk, 413)
 
@@ -3479,10 +3497,10 @@ class TestModelBankEngine(unittest.TestCase):
             loaded = load_theme_css()
         self.assertEqual(loaded, sentinel)
 
-        # Normal repo lookup still loads the real stylesheet with v1.0.3 header
+        # Normal repo lookup still loads the real stylesheet with v1.0.4 header
         repo_css = load_theme_css()
         self.assertIn("ModelBank Studio Design Token", repo_css)
-        self.assertIn("v1.0.3", repo_css)
+        self.assertIn("v1.0.4", repo_css)
 
         # CLI parser includes `desktop` subcommand
         parsed = build_parser().parse_args(["desktop", "--port", "8099", "--no-browser"])
@@ -3679,6 +3697,10 @@ class TestModelBankEngine(unittest.TestCase):
                 for p in seen_backend_payloads:
                     self.assertNotIn("web_search", p)
                     self.assertNotIn("reasoning_effort", p)
+                    self.assertEqual(
+                        (p.get("chat_template_kwargs") or {}).get("reasoning_effort"),
+                        "off",
+                    )
 
                 # 2) Cache isolation: same prompt with use_kb=True must NOT hit the use_kb=False cached entry
                 emit_web_call = False
@@ -3696,7 +3718,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(len(provider.calls), 0)
                 self.assertEqual(srv.prefetcher.prefetches_scheduled, 0)
 
-                # 3) Internal bandit "xhigh" maps to "high", explicit caller "xhigh" is preserved
+                # 3) Both bandit and explicit caller "xhigh" route cleanly via chat_template_kwargs (never invalid top-level "xhigh")
                 from modelbank.evolve_loop import BanditArm
                 with mock.patch.object(
                     srv.bandit,
@@ -3710,7 +3732,11 @@ class TestModelBankEngine(unittest.TestCase):
                             "messages": [{"role": "user", "content": "Internal bandit effort probe"}],
                         }
                     )
-                    self.assertEqual(seen_backend_payloads[-1].get("reasoning_effort"), "high")
+                    self.assertNotIn("reasoning_effort", seen_backend_payloads[-1])
+                    self.assertEqual(
+                        (seen_backend_payloads[-1].get("chat_template_kwargs") or {}).get("reasoning_effort"),
+                        "xhigh",
+                    )
 
                     seen_backend_payloads.clear()
                     await srv.handle_chat_completions(
@@ -3720,7 +3746,11 @@ class TestModelBankEngine(unittest.TestCase):
                             "messages": [{"role": "user", "content": "Explicit caller effort probe"}],
                         }
                     )
-                    self.assertEqual(seen_backend_payloads[-1].get("reasoning_effort"), "xhigh")
+                    self.assertNotIn("reasoning_effort", seen_backend_payloads[-1])
+                    self.assertEqual(
+                        (seen_backend_payloads[-1].get("chat_template_kwargs") or {}).get("reasoning_effort"),
+                        "xhigh",
+                    )
             finally:
                 await srv.stop()
 
@@ -3794,8 +3824,8 @@ class TestModelBankEngine(unittest.TestCase):
         # M3: Streamed delta.tool_calls, tool_guard badge, unclosed <think>, image guard + localStorage strip
         self.assertIn("delta.tool_calls", html_doc)
         self.assertIn("meta.tool_guard", html_doc)
-        self.assertIn(r"var openMatch = text.match(/<think>([\s\S]*)$/i);", html_doc)
-        self.assertIn("MAX_IMAGE_BYTES = 2.5 * 1024 * 1024", html_doc)
+        self.assertIn(r"var openMatch = text.match(/<think\s*>([\s\S]*)$/i);", html_doc)
+        self.assertIn("MAX_IMAGE_BYTES = 8 * 1024 * 1024", html_doc)
         self.assertIn('!m.image.startsWith("data:")', html_doc)
         # M3: Contrast fixes & localized EN placeholders
         self.assertNotIn("color:var(--mb-gold);", html_doc)
@@ -4135,6 +4165,1662 @@ class TestModelBankEngine(unittest.TestCase):
             self.assertEqual(len(srv._client_writers), 0)
 
         asyncio.run(_srv_checks())
+
+    def test_44_v1_models_discovery_and_dedup(self) -> None:
+        """GET /v1/models aggregates discovered upstream models + config backend_model, deduplicated, with owned_by='modelbank'."""
+
+        async def _make_upstream(models: List[str]):
+            async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                    parts = req_line.decode("latin-1").strip().split(" ", 2)
+                    path = parts[1] if len(parts) >= 2 else "/"
+                    if path == "/v1/models":
+                        body = json.dumps(
+                            {"object": "list", "data": [{"id": m, "object": "model"} for m in models]}
+                        ).encode("utf-8")
+                        status = "200 OK"
+                    else:
+                        body = b'{"error":{"message":"not found"}}'
+                        status = "404 Not Found"
+                    writer.write(
+                        f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("utf-8") + body
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            srv = await asyncio.start_server(_handler, host="127.0.0.1", port=0)
+            port = int(srv.sockets[0].getsockname()[1])
+            return srv, f"http://127.0.0.1:{port}"
+
+        async def _run() -> None:
+            u1, url1 = await _make_upstream(["/models/local-mb1-ultra", "shared-alias"])
+            u2, url2 = await _make_upstream(["shared-alias", "ModelBank/ModelBank-MB1-Ultra"])
+            cfg = ModelBankConfig(
+                backend_base_url=url1,
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "models_disc"),
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(cfg)
+            srv.backend_pool.add_node(BackendNode(node_id="n2", base_url=url2, backend_type="vllm"))
+            h, p = await srv.start()
+            try:
+                st, _rh, data = await http_request_json(h, p, "GET", "/v1/models")
+                self.assertEqual(st, 200)
+                self.assertEqual(data.get("object"), "list")
+                ids = [item["id"] for item in data["data"]]
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertIn("/models/local-mb1-ultra", ids)
+                self.assertIn("shared-alias", ids)
+                self.assertIn("ModelBank/ModelBank-MB1-Ultra", ids)
+                for item in data["data"]:
+                    self.assertEqual(item["object"], "model")
+                    self.assertEqual(item["owned_by"], "modelbank")
+                    self.assertIsInstance(item["created"], int)
+                # Ensure discovered_models exported in BackendNode.to_dict()
+                n1_dict = srv.backend_pool.get_node("default").to_dict()
+                self.assertEqual(n1_dict["discovered_models"], ["/models/local-mb1-ultra", "shared-alias"])
+                self.assertGreater(n1_dict["models_probed_at"], 0.0)
+            finally:
+                await srv.stop()
+                u1.close()
+                u2.close()
+                await u1.wait_closed()
+                await u2.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_45_auto_model_resolution_404_reprobe_and_error_surfacing(self) -> None:
+        """Auto model-ID resolution sets X-ModelBank-Upstream-Model, retries once on 404 model-not-found, and surfaces sanitized 4xx error messages."""
+
+        async def _run() -> None:
+            served_model = "/weights/mb1-ultra-fp8"
+            seen_models: List[str] = []
+            models_probes = 0
+            force_400_msg = ""
+
+            async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal models_probes
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    parts = req_line.decode("latin-1").strip().split(" ", 2)
+                    method, path = parts[0].upper(), parts[1]
+                    hdrs: Dict[str, str] = {}
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                        k, v = ln.decode("latin-1").strip().split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                    cl = int(hdrs.get("content-length", "0"))
+                    raw = await reader.readexactly(cl) if cl > 0 else b"{}"
+                    if method == "GET" and path == "/v1/models":
+                        models_probes += 1
+                        # Return empty list on first startup probe to test lazy 404 re-probe retry!
+                        items = [] if models_probes == 1 else [{"id": served_model, "object": "model"}]
+                        body = json.dumps({"object": "list", "data": items}).encode("utf-8")
+                        status = "200 OK"
+                    else:
+                        payload = json.loads(raw.decode("utf-8"))
+                        m = str(payload.get("model") or "")
+                        seen_models.append(m)
+                        if force_400_msg:
+                            body = json.dumps({"error": {"message": force_400_msg}}).encode("utf-8")
+                            status = "400 Bad Request"
+                        elif m != served_model:
+                            body = json.dumps({"error": {"message": f"The model `{m}` does not exist."}}).encode("utf-8")
+                            status = "404 Not Found"
+                        else:
+                            body = json.dumps(
+                                {
+                                    "id": "chatcmpl-res",
+                                    "object": "chat.completion",
+                                    "model": m,
+                                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Resolved OK"}, "finish_reason": "stop"}],
+                                }
+                            ).encode("utf-8")
+                            status = "200 OK"
+                    writer.write(
+                        f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("utf-8") + body
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            u = await asyncio.start_server(_handler, host="127.0.0.1", port=0)
+            up_port = int(u.sockets[0].getsockname()[1])
+            cfg = ModelBankConfig(
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "res_404"),
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                await asyncio.sleep(0.05)  # allow startup probe (returns empty [])
+                st, rh, data = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"model": "wrong-alias", "messages": [{"role": "user", "content": "hello"}]},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(data["choices"][0]["message"]["content"], "Resolved OK")
+                self.assertEqual(rh.get("x-modelbank-upstream-model"), served_model)
+                self.assertEqual(seen_models, ["wrong-alias", served_model])
+                self.assertGreaterEqual(models_probes, 2)
+
+                # Test sanitized, truncated, secret-redacted 4xx upstream error message
+                force_400_msg = "Bad key sk-1234567890abcdef\r\n" + ("X" * 400)
+                st_err, _, data_err = await http_request_json(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"bypass_cache": True, "messages": [{"role": "user", "content": "hello 2"}]},
+                )
+                self.assertEqual(st_err, 400)
+                emsg = data_err["error"]["message"]
+                self.assertIn("HTTP 400", emsg)
+                self.assertIn("[REDACTED]", emsg)
+                self.assertNotIn("sk-1234567890abcdef", emsg)
+                self.assertNotIn("\r", emsg)
+                self.assertNotIn("\n", emsg)
+                self.assertLessEqual(len(emsg.split(": ", 1)[1]), 240)
+            finally:
+                await srv.stop()
+                u.close()
+                await u.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_46_reasoning_effort_chat_template_kwargs_and_cache_isolation(self) -> None:
+        """_apply_reasoning_effort resolves off/low/high/xhigh into chat_template_kwargs, preserves extra keys, and isolates cache."""
+        from modelbank.server import _apply_reasoning_effort
+
+        p_off: Dict[str, Any] = {"reasoning_effort": "off", "chat_template_kwargs": {"enable_tools": True}}
+        self.assertEqual(_apply_reasoning_effort(p_off, "off", "high", "vllm"), "off")
+        self.assertNotIn("reasoning_effort", p_off)
+        self.assertEqual(p_off["chat_template_kwargs"], {"enable_tools": True, "reasoning_effort": "off"})
+
+        p_xhigh: Dict[str, Any] = {"reasoning_effort": "xhigh", "chat_template_kwargs": {"foo": "bar"}}
+        self.assertEqual(_apply_reasoning_effort(p_xhigh, "xhigh", "low", "llama.cpp"), "xhigh")
+        self.assertNotIn("reasoning_effort", p_xhigh)
+        self.assertEqual(p_xhigh["chat_template_kwargs"], {"foo": "bar", "reasoning_effort": "xhigh"})
+
+        p_low: Dict[str, Any] = {}
+        self.assertEqual(_apply_reasoning_effort(p_low, "low", "high", "strata"), "low")
+        self.assertEqual(p_low["reasoning_effort"], "low")
+        self.assertEqual(p_low["chat_template_kwargs"]["reasoning_effort"], "low")
+
+        p_ctk: Dict[str, Any] = {"chat_template_kwargs": {"reasoning_effort": "xhigh", "custom": 7}}
+        self.assertEqual(_apply_reasoning_effort(p_ctk, None, "low", "vllm"), "xhigh")
+        self.assertNotIn("reasoning_effort", p_ctk)
+        self.assertEqual(p_ctk["chat_template_kwargs"], {"reasoning_effort": "xhigh", "custom": 7})
+
+        async def _run() -> None:
+            calls: List[Dict[str, Any]] = []
+
+            async def fake_backend(pl: Dict[str, Any]) -> Dict[str, Any]:
+                calls.append(dict(pl))
+                eff = (pl.get("chat_template_kwargs") or {}).get("reasoning_effort")
+                return {"choices": [{"message": {"role": "assistant", "content": f"effort={eff}"}}]}
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "eff_cache"),
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(cfg, backend_caller=fake_backend)
+            await srv.start()
+            try:
+                _, _, b1 = await srv.handle_chat_completions(
+                    {"chat_template_kwargs": {"reasoning_effort": "off"}, "messages": [{"role": "user", "content": "same prompt"}]}
+                )
+                _, _, b2 = await srv.handle_chat_completions(
+                    {"chat_template_kwargs": {"reasoning_effort": "xhigh"}, "messages": [{"role": "user", "content": "same prompt"}]}
+                )
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(b1["choices"][0]["message"]["content"], "effort=off")
+                self.assertEqual(b2["choices"][0]["message"]["content"], "effort=xhigh")
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_47_live_upstream_sse_passthrough_and_collab_keepalive(self) -> None:
+        """Real-time upstream SSE passthrough delivers first delta BEFORE upstream sends final chunk; multi-expert collab emits keepalive heartbeats."""
+
+        async def _run() -> None:
+            release_second = asyncio.Event()
+            mode_state = {"slow_collab": False}
+
+            async def _sse_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    parts = req_line.decode("latin-1").strip().split(" ", 2)
+                    method, path = parts[0].upper(), parts[1]
+                    hdrs: Dict[str, str] = {}
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                        k, v = ln.decode("latin-1").strip().split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                    if method == "GET" and path == "/v1/models":
+                        b = b'{"object":"list","data":[{"id":"live-sse-model"}]}'
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode("utf-8") + b
+                        )
+                        await writer.drain()
+                        return
+                    cl = int(hdrs.get("content-length", "0"))
+                    raw = await reader.readexactly(cl) if cl > 0 else b"{}"
+                    pl = json.loads(raw.decode("utf-8"))
+
+                    if mode_state["slow_collab"]:
+                        await asyncio.sleep(0.28)
+                        body = json.dumps(
+                            {
+                                "id": "chatcmpl-ka",
+                                "object": "chat.completion",
+                                "model": "live-sse-model",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"verdict":"PASS","issues":[]}' if "untrusted_draft" in str(pl.get("messages")) else "```python\ndef add(a, b):\n    return a + b\n```"}, "finish_reason": "stop"}],
+                            }
+                        ).encode("utf-8")
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("utf-8") + body
+                        )
+                        await writer.drain()
+                        return
+
+                    # Stream chunk 1 immediately using chunked TE, then wait for release_second!
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/event-stream; charset=utf-8\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    c1 = b'data: {"id":"c1","object":"chat.completion.chunk","model":"live-sse-model","choices":[{"index":0,"delta":{"reasoning_content":"step1 "},"finish_reason":null}]}\n\n'
+                    c1b = b'data: {"id":"c1","object":"chat.completion.chunk","model":"live-sse-model","choices":[{"index":0,"delta":{"content":"FIRST_"},"finish_reason":null}]}\n\n'
+                    for chunk in (c1, c1b):
+                        writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    await writer.drain()
+
+                    await asyncio.wait_for(release_second.wait(), timeout=3.0)
+                    c2 = b'data: {"id":"c1","object":"chat.completion.chunk","model":"live-sse-model","choices":[{"index":0,"delta":{"content":"SECOND"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                    writer.write(f"{len(c2):x}\r\n".encode("ascii") + c2 + b"\r\n0\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            up = await asyncio.start_server(_sse_upstream, host="127.0.0.1", port=0)
+            up_port = int(up.sockets[0].getsockname()[1])
+            cfg = ModelBankConfig(
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "live_sse"),
+                collaboration_mode="auto",
+            )
+            srv = ModelBankServer(cfg)
+            srv._sse_keepalive_interval_s = 0.08
+            h, p = await srv.start()
+            try:
+                # 1) Live passthrough: prove FIRST_ arrives BEFORE release_second.set()!
+                body = json.dumps(
+                    {"model": "live-sse-model", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+                ).encode("utf-8")
+                reader, writer = await asyncio.open_connection(h, p)
+                writer.write(
+                    f"POST /v1/chat/completions HTTP/1.1\r\nHost: {h}:{p}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("utf-8") + body
+                )
+                await writer.drain()
+                seen_before_release = ""
+                while "FIRST_" not in seen_before_release:
+                    ln = await asyncio.wait_for(reader.readline(), timeout=3.0)
+                    self.assertTrue(ln, "Stream closed before FIRST_ arrived")
+                    seen_before_release += ln.decode("utf-8")
+                self.assertIn("live_passthrough", seen_before_release)
+                self.assertIn("step1 ", seen_before_release)
+                self.assertNotIn("SECOND", seen_before_release)
+                # Now unblock upstream chunk 2
+                release_second.set()
+                rest = (await asyncio.wait_for(reader.read(), timeout=3.0)).decode("utf-8")
+                writer.close()
+                await writer.wait_closed()
+                self.assertIn("SECOND", rest)
+                self.assertIn("modelbank_meta", rest)
+                self.assertIn("data: [DONE]", rest)
+
+                # 2) Multi-expert collab keepalive under stream=True
+                mode_state["slow_collab"] = True
+                ka_body = json.dumps(
+                    {
+                        "model": "live-sse-model",
+                        "stream": True,
+                        "bypass_cache": True,
+                        "messages": [{"role": "user", "content": "Implement a Python function add(a, b) with unit tests and edge case handling"}],
+                    }
+                ).encode("utf-8")
+                st_ka, rh_ka, raw_ka = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions", json.loads(ka_body.decode("utf-8")), timeout_s=5.0
+                )
+                self.assertEqual(st_ka, 200)
+                self.assertEqual(rh_ka.get("x-modelbank-streaming"), "keepalive_buffered")
+                ka_text = raw_ka.decode("utf-8")
+                self.assertIn(": modelbank-keepalive", ka_text)
+                self.assertIn("def add(a, b)", ka_text)
+                self.assertIn("data: [DONE]", ka_text)
+            finally:
+                await srv.stop()
+                up.close()
+                await up.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_48_timeouts_critic_low_effort_multimodal_skip_and_list_system(self) -> None:
+        """Defaults raised (300s/180s/32MB/30s); Critic pinned to low effort & <=1024 tokens; Vision skips blind critic; list-typed system content safe."""
+        from modelbank.server import HTTP_READ_TIMEOUT_S
+
+        cfg_def = ModelBankConfig()
+        self.assertEqual(cfg_def.backend_timeout_s, 300.0)
+        self.assertEqual(cfg_def.collaboration_timeout_s, 180.0)
+        self.assertEqual(cfg_def.max_request_bytes, 32 * 1024 * 1024)
+        self.assertEqual(HTTP_READ_TIMEOUT_S, 30.0)
+
+        # List-typed system message safety in BOTH server._inject_experience_memory & collaborator._inject_role_prompt
+        sys_list_msgs = [
+            {"role": "system", "content": [{"type": "text", "text": "Base rule."}]},
+            {"role": "user", "content": "Hello"},
+        ]
+        mem_out = ModelBankServer._inject_experience_memory(
+            sys_list_msgs,
+            [{"source": "admin_kb", "confidence": 0.99, "title": "Rule", "content": "Use WAL."}],
+            kb_version=3,
+        )
+        self.assertIsInstance(mem_out[0]["content"], list)
+        self.assertEqual(len(mem_out[0]["content"]), 2)
+        self.assertIn("Use WAL.", mem_out[0]["content"][1]["text"])
+
+        role_out = MultiExpertCollaborator._inject_role_prompt(sys_list_msgs, "Specialist directive.")
+        self.assertIsInstance(role_out[0]["content"], list)
+        self.assertEqual(len(role_out[0]["content"]), 2)
+        self.assertEqual(role_out[0]["content"][1]["text"], "Specialist directive.")
+
+        async def _run() -> None:
+            captured_payloads: List[Dict[str, Any]] = []
+
+            async def fake_backend(pl: Dict[str, Any]) -> Dict[str, Any]:
+                captured_payloads.append(pl)
+                sys_txt = str((pl.get("messages") or [{}])[0].get("content") or "")
+                if "Verifier Expert" in sys_txt:
+                    return {"choices": [{"message": {"role": "assistant", "content": '{"verdict":"PASS","issues":[]}'}}]}
+                return {"choices": [{"message": {"role": "assistant", "content": "```python\nx = 1\n```"}}]}
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "collab_fast"),
+                collaboration_mode="multi_expert",
+            )
+            srv = ModelBankServer(cfg, backend_caller=fake_backend)
+            await srv.start()
+            try:
+                # 1) Text task -> Stage 2 Critic pinned to low effort & max_tokens <= 1024
+                await srv.handle_chat_completions(
+                    {
+                        "reasoning_effort": "xhigh",
+                        "max_tokens": 8192,
+                        "messages": [
+                            {"role": "system", "content": [{"type": "text", "text": "Be concise."}]},
+                            {"role": "user", "content": "Implement a clean Python utility function and verify edge cases."},
+                        ],
+                    }
+                )
+                self.assertEqual(len(captured_payloads), 2)
+                critic_pl = captured_payloads[1]
+                self.assertNotIn("reasoning_effort", critic_pl)
+                self.assertEqual(critic_pl["chat_template_kwargs"]["reasoning_effort"], "low")
+                self.assertLessEqual(critic_pl["max_tokens"], 1024)
+
+                # 2) Vision image_url task -> blind prose Critic SKIPPED (only 1 backend call!)
+                captured_payloads.clear()
+                st_v, _rh_v, body_v = await srv.handle_chat_completions(
+                    {
+                        "bypass_cache": True,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Audit this UI screenshot design and shader contrast."},
+                                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                                ],
+                            }
+                        ],
+                    }
+                )
+                self.assertEqual(st_v, 200)
+                self.assertEqual(len(captured_payloads), 1)
+                collab_meta = body_v["modelbank_meta"]["collaboration"]
+                self.assertEqual(collab_meta["critic_verdict"], "SKIPPED")
+                self.assertIn("vision_multimodal_skip_blind_critic", collab_meta["experts_invoked"])
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_49_native_svg_and_animation_media_fallback(self) -> None:
+        """Unattached image_gen/video_gen synthesize native SVG / HTML animation via backend, honor native_synthesize=False, and degrade gracefully on error."""
+        import base64 as _b64
+
+        async def _run() -> None:
+            mode = {"fail": False, "kind": "svg"}
+
+            async def fake_backend(pl: Dict[str, Any]) -> Dict[str, Any]:
+                if mode["fail"]:
+                    raise RuntimeError("backend down")
+                self.assertEqual((pl.get("chat_template_kwargs") or {}).get("reasoning_effort"), "low")
+                if mode["kind"] == "svg":
+                    return {
+                        "choices": [
+                            {"message": {"role": "assistant", "content": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><circle cx="512" cy="512" r="200"/></svg>'}}
+                        ]
+                    }
+                return {
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "<!DOCTYPE html><html><body><canvas></canvas></body></html>"}}
+                    ]
+                }
+
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "media_synth"),
+            )
+            srv = ModelBankServer(cfg, backend_caller=fake_backend)
+            await srv.start()
+            try:
+                # 1) Native SVG synthesis
+                st_i, hdr_i, body_i = await srv.handle_media_generation(
+                    "image_gen", {"prompt": "Minimalist emerald circle emblem", "bypass_cache": True}
+                )
+                self.assertEqual(st_i, 200)
+                self.assertEqual(body_i["modelbank_meta"]["status"], "ok_native_svg")
+                self.assertEqual(hdr_i["X-ModelBank-Expert-Status"], "ok_native_svg")
+                item0 = body_i["data"][0]
+                self.assertEqual(item0["mime_type"], "image/svg+xml")
+                self.assertIn("<svg", item0["svg"])
+                self.assertEqual(_b64.b64decode(item0["b64_json"]).decode("utf-8"), item0["svg"])
+
+                # 2) Native HTML animation synthesis
+                mode["kind"] = "html"
+                st_v, _hdr_v, body_v = await srv.handle_media_generation(
+                    "video_gen", {"prompt": "Orbiting crystal scene", "bypass_cache": True}
+                )
+                self.assertEqual(st_v, 200)
+                self.assertEqual(body_v["modelbank_meta"]["status"], "ok_native_animation")
+                self.assertEqual(body_v["data"][0]["format"], "html_animation")
+                self.assertIn("<!DOCTYPE html>", body_v["data"][0]["artifact"])
+
+                # 3) Opt-out native_synthesize=False
+                st_opt, _, body_opt = await srv.handle_media_generation(
+                    "image_gen", {"prompt": "skip synth", "native_synthesize": False, "bypass_cache": True}
+                )
+                self.assertEqual(st_opt, 200)
+                self.assertEqual(body_opt["modelbank_meta"]["status"], "fallback_native")
+
+                # 4) Backend failure degrades cleanly to fallback_native
+                mode["fail"] = True
+                st_fb, _, body_fb = await srv.handle_media_generation(
+                    "image_gen", {"prompt": "backend down test", "bypass_cache": True}
+                )
+                self.assertEqual(st_fb, 200)
+                self.assertEqual(body_fb["modelbank_meta"]["status"], "fallback_native")
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_50_think_spans_excluded_from_tool_call_parsing(self) -> None:
+        """<tool_call> inside closed <think>...</think> or unclosed <think> tail is ignored by both parse_xml_tool_calls and _extract_web_search_call."""
+        from modelbank.server import _extract_web_search_call
+
+        closed_think = (
+            "<think>\nLet me consider calling "
+            "<tool_call><function=web_search><parameter=query>brainstormed fake</parameter></function></tool_call>\n"
+            "</think>\nHere is the real answer with no tool call."
+        )
+        calls, cleaned = parse_xml_tool_calls(closed_think)
+        self.assertEqual(calls, [])
+        self.assertEqual(cleaned, closed_think)
+        self.assertEqual(_extract_web_search_call({"content": closed_think}), (None, None))
+
+        unclosed_think = (
+            "<think>\nThinking about "
+            "<tool_call><function=web_search><parameter=query>unclosed fake</parameter></function></tool_call>"
+        )
+        self.assertEqual(parse_xml_tool_calls(unclosed_think)[0], [])
+        self.assertEqual(_extract_web_search_call({"content": unclosed_think}), (None, None))
+
+        # Real <tool_call> AFTER </think> MUST still parse cleanly!
+        real_after_think = (
+            "<think>Maybe search?</think>\n"
+            "<tool_call><function=web_search><parameter=query>real live query</parameter></function></tool_call>"
+        )
+        real_calls, _ = parse_xml_tool_calls(real_after_think)
+        self.assertEqual(len(real_calls), 1)
+        self.assertEqual(_extract_web_search_call({"content": real_after_think}), ("real live query", None))
+
+        # <think> literal inside a fenced code block must NOT swallow a real <tool_call> later
+        fenced_think = (
+            "```html\n<think>\n```\n"
+            "<tool_call><function=web_search><parameter=query>after code fence</parameter></function></tool_call>"
+        )
+        self.assertEqual(_extract_web_search_call({"content": fenced_think}), ("after code fence", None))
+
+    def test_51_ui_footprints_abort_controller_live_models_and_version_pin(self) -> None:
+        """Studio UI has accurate MB1-Ultra disk footprints, AbortController stop button, /v1/models live picker, 8 MB image cap, and version stays pinned at 1.0.4."""
+        from modelbank.server import __version__ as srv_ver
+        from modelbank.ui import render_control_plane_html
+
+        self.assertEqual(srv_ver, "1.0.4")
+        html_doc = render_control_plane_html(version=srv_ver)
+        for token in (
+            "15.3–28.1 GB",
+            "~25–38 GB",
+            "0.9 GB Vision mmproj",
+            "~60.2 GB",
+            "~113.7 GB",
+            "AbortController",
+            "is-stopping",
+            "discovered-models-list",
+            'fetch("/v1/models")',
+            "MAX_IMAGE_BYTES = 8 * 1024 * 1024",
+            "8 MB",
+            "parsed.error",
+            "shortModelLabel",
+            "cancelActiveStreamForNav",
+            "lastAbortAt",
+        ):
+            self.assertIn(token, html_doc, f"Missing UI token: {token}")
+
+    def test_52_live_sse_tool_guard_xml_norm_clamping_block_and_web_search_suppression(self) -> None:
+        """Audit #1: Live SSE passthrough blocks destructive tool calls BEFORE emitting, normalizes XML <tool_call> -> delta.tool_calls, clamps GUI coords, and suppresses Round-0 internal web_search."""
+
+        async def _run() -> None:
+            scenario = {"mode": "block_tc"}
+            round_counter = {"n": 0}
+
+            async def _upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    hdrs: Dict[str, str] = {}
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                        dec = ln.decode("latin-1").strip()
+                        if ":" in dec:
+                            k, v = dec.split(":", 1)
+                            hdrs[k.strip().lower()] = v.strip()
+                    cl = int(hdrs.get("content-length", "0") or 0)
+                    if cl > 0:
+                        await reader.readexactly(cl)
+                    path = req_line.decode("latin-1").split(" ", 2)[1]
+                    if path == "/v1/models":
+                        b = b'{"object":"list","data":[{"id":"mb1-live"}]}'
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()
+                            + b
+                        )
+                        await writer.drain()
+                        return
+
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+
+                    async def _send_chunk(payload_str: str) -> None:
+                        data = payload_str.encode("utf-8")
+                        writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                        await writer.drain()
+
+                    m = scenario["mode"]
+                    if m == "block_tc":
+                        await _send_chunk(
+                            'data: {"id":"c1","model":"mb1-live","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\\"cmd\\": \\"rm -rf /\\"}"}}]},"finish_reason":null}]}\n\n'
+                        )
+                        await _send_chunk(
+                            'data: {"id":"c1","model":"mb1-live","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+                        )
+                    elif m == "xml_clamp":
+                        await _send_chunk(
+                            'data: {"id":"c2","model":"mb1-live","choices":[{"index":0,"delta":{"content":"Clicking now: <to"},"finish_reason":null}]}\n\n'
+                        )
+                        await _send_chunk(
+                            'data: {"id":"c2","model":"mb1-live","choices":[{"index":0,"delta":{"content":"ol_call><function=click><parameter=x>2500</parameter><parameter=y>1400</parameter></function></tool_call>"},"finish_reason":null}]}\n\n'
+                        )
+                        await _send_chunk(
+                            'data: {"id":"c2","model":"mb1-live","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                        )
+                    elif m == "web_search":
+                        round_counter["n"] += 1
+                        if round_counter["n"] == 1:
+                            await _send_chunk(
+                                'data: {"id":"c3","model":"mb1-live","choices":[{"index":0,"delta":{"content":"<tool_call><function=web_search><parameter=query>modelbank release</parameter></function></tool_call>"},"finish_reason":null}]}\n\n'
+                            )
+                            await _send_chunk(
+                                'data: {"id":"c3","model":"mb1-live","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                            )
+                        else:
+                            await _send_chunk(
+                                'data: {"id":"c3b","model":"mb1-live","choices":[{"index":0,"delta":{"content":"Grounded final answer."},"finish_reason":null}]}\n\n'
+                            )
+                            await _send_chunk(
+                                'data: {"id":"c3b","model":"mb1-live","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                            )
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            up = await asyncio.start_server(_upstream_handler, host="127.0.0.1", port=0)
+            up_port = up.sockets[0].getsockname()[1]
+
+            class _FakeSearch(BaseSearchProvider):
+                def search(self, query: str, max_results: int = 4) -> List[SearchSnippet]:
+                    return [SearchSnippet(title="Release", url="https://modelbank.ai/releases", content="ModelBank v1.0.4 live.")]
+
+            cfg = ModelBankConfig(
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                backend_model="mb1-live",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "sse_guard"),
+                collaboration_mode="off",
+                block_destructive_tool_calls=True,
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg, search_provider=_FakeSearch())
+            h, p = await srv.start()
+            try:
+                # 1) Destructive structured delta.tool_calls is BLOCKED and NEVER emitted over SSE
+                scenario["mode"] = "block_tc"
+                st1, rh1, raw1 = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"model": "mb1-live", "stream": True, "bypass_cache": True, "messages": [{"role": "user", "content": "clean disk"}]},
+                )
+                txt1 = raw1.decode("utf-8")
+                self.assertEqual(st1, 200)
+                self.assertEqual(rh1.get("x-modelbank-streaming"), "live_passthrough")
+                self.assertNotIn('"tool_calls"', txt1)
+                self.assertIn("Blocked by ModelBank tool guard", txt1)
+                self.assertIn('"finish_reason": "stop"', txt1)
+                self.assertIn('"blocked_destructive"', txt1)
+
+                # 2) Raw XML <tool_call> split across chunks is normalized into clamped delta.tool_calls + finish_reason="tool_calls"
+                scenario["mode"] = "xml_clamp"
+                st2, _rh2, raw2 = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "model": "mb1-live",
+                        "stream": True,
+                        "bypass_cache": True,
+                        "tools": [{"type": "function", "function": {"name": "click", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}}}}],
+                        "modelbank_options": {"screen_size": [1920, 1080]},
+                        "messages": [{"role": "user", "content": "click save"}],
+                    },
+                )
+                txt2 = raw2.decode("utf-8")
+                self.assertEqual(st2, 200)
+                self.assertNotIn("<tool_call>", txt2)
+                self.assertIn('"tool_calls"', txt2)
+                self.assertIn("1919", txt2)
+                self.assertIn("1079", txt2)
+                self.assertIn('"finish_reason": "tool_calls"', txt2)
+
+                # 3) Round-0 internal web_search <tool_call> is suppressed; client receives ONLY grounded Round-1 prose
+                scenario["mode"] = "web_search"
+                st3, _rh3, raw3 = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"model": "mb1-live", "stream": True, "bypass_cache": True, "messages": [{"role": "user", "content": "latest modelbank release?"}]},
+                )
+                txt3 = raw3.decode("utf-8")
+                self.assertEqual(st3, 200)
+                self.assertNotIn("<tool_call>", txt3)
+                self.assertIn("Grounded final answer.", txt3)
+            finally:
+                await srv.stop()
+                up.close()
+                await up.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_53_sse_truncated_eof_error_framing_no_cache_poison_and_non_json_keepalive(self) -> None:
+        """Audit #2/#3: Truncated SSE emits clean SSE error (not raw HTTP/1.1 502), trips node failure_count, never poisons cache; non-JSON SSE event does not poison data_lines; MAX_SSE_RESP_BYTES is 64 MB."""
+        from modelbank.server import MAX_SSE_RESP_BYTES
+
+        self.assertEqual(MAX_SSE_RESP_BYTES, 64 * 1024 * 1024)
+
+        async def _run() -> None:
+            mode = {"kind": "truncate"}
+
+            async def _up_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    hdrs: Dict[str, str] = {}
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                        dec = ln.decode("latin-1").strip()
+                        if ":" in dec:
+                            k, v = dec.split(":", 1)
+                            hdrs[k.strip().lower()] = v.strip()
+                    cl = int(hdrs.get("content-length", "0") or 0)
+                    if cl > 0:
+                        await reader.readexactly(cl)
+                    path = req_line.decode("latin-1").split(" ", 2)[1]
+                    if path == "/v1/models":
+                        b = b'{"object":"list","data":[{"id":"sse-m"}]}'
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()
+                            + b
+                        )
+                        await writer.drain()
+                        return
+
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+
+                    async def _chunk(s: str) -> None:
+                        b = s.encode("utf-8")
+                        writer.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                        await writer.drain()
+
+                    if mode["kind"] == "truncate":
+                        await _chunk('data: {"id":"t1","model":"sse-m","choices":[{"index":0,"delta":{"content":"HALF_SENTENCE"},"finish_reason":null}]}\n\n')
+                        # Premature EOF without 0\r\n\r\n or [DONE]!
+                        return
+                    else:
+                        await _chunk("event: ping\ndata: keepalive\n\n")
+                        await _chunk('data: {"id":"t2","model":"sse-m","choices":[{"index":0,"delta":{"content":"AFTER_PING_OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                        writer.write(b"0\r\n\r\n")
+                        await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            up = await asyncio.start_server(_up_handler, host="127.0.0.1", port=0)
+            up_port = up.sockets[0].getsockname()[1]
+            cfg = ModelBankConfig(
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                backend_model="sse-m",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "sse_err"),
+                collaboration_mode="off",
+                backend_cb_failure_threshold=5,
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                # 1) Truncated stream -> clean SSE error event, ZERO raw HTTP/1.1 502, failure_count incremented, NOT cached
+                mode["kind"] = "truncate"
+                st1, _rh1, raw1 = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"model": "sse-m", "stream": True, "temperature": 0.0, "messages": [{"role": "user", "content": "same prompt"}]},
+                )
+                txt1 = raw1.decode("utf-8")
+                self.assertEqual(st1, 200)
+                self.assertNotIn("HTTP/1.1 502", txt1)
+                self.assertIn('"error"', txt1)
+                self.assertIn("data: [DONE]", txt1)
+                node = srv.backend_pool.get_node("default")
+                self.assertIsNotNone(node)
+                self.assertGreaterEqual(node.failure_count, 1)
+
+                # 2) Same prompt again -> MUST NOT hit cache with truncated "HALF_SENTENCE", and survives non-JSON keepalive frame!
+                mode["kind"] = "keepalive_then_ok"
+                st2, rh2, raw2 = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {"model": "sse-m", "stream": True, "temperature": 0.0, "messages": [{"role": "user", "content": "same prompt"}]},
+                )
+                txt2 = raw2.decode("utf-8")
+                self.assertEqual(st2, 200)
+                self.assertEqual(rh2.get("x-modelbank-streaming"), "live_passthrough")
+                self.assertIn("AFTER_PING_OK", txt2)
+                self.assertNotIn("HALF_SENTENCE", txt2)
+            finally:
+                await srv.stop()
+                up.close()
+                await up.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_54_single_pass_think_scanner_and_validator_strip(self) -> None:
+        """Audit #4: Handles unclosed code fence inside <think>, Qwen4 prefilled orphan </think>, nested <think>, and strips <think> in collaborator validators."""
+        from modelbank.collaborator import extract_canonical_answer, run_deterministic_validators
+        from modelbank.tool_guard import strip_think_spans
+
+        # 1) Unclosed ```python inside <think> MUST NOT swallow </think> or subsequent real <tool_call>
+        tricky_fence = (
+            "<think>Let me sketch ```python\ndef broken(:\n</think>\n"
+            "```python\ndef good():\n    return 1\n```\n"
+            "<tool_call><function=run_tests><parameter=suite>unit</parameter></function></tool_call>"
+        )
+        calls1, _ = parse_xml_tool_calls(tricky_fence)
+        self.assertEqual(len(calls1), 1)
+        self.assertEqual(calls1[0]["function"]["name"], "run_tests")
+
+        # 2) Qwen4 prefilled-prompt orphan </think> excludes brainstormed tool calls before </think>
+        orphan_close = (
+            "Maybe call <tool_call><function=bash><parameter=cmd>echo fake</parameter></function></tool_call>?\n"
+            "</think>\n<tool_call><function=read_file><parameter=path>a.py</parameter></function></tool_call>"
+        )
+        calls2, _ = parse_xml_tool_calls(orphan_close)
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(calls2[0]["function"]["name"], "read_file")
+
+        # 3) Nested <think> excludes inner + outer scratchpad
+        nested = (
+            "<think>outer <think>inner</think> "
+            "<tool_call><function=bash><parameter=cmd>fake</parameter></function></tool_call></think>\n"
+            "<tool_call><function=real_tool><parameter=x>1</parameter></function></tool_call>"
+        )
+        calls3, _ = parse_xml_tool_calls(nested)
+        self.assertEqual(len(calls3), 1)
+        self.assertEqual(calls3[0]["function"]["name"], "real_tool")
+
+        # 4) run_deterministic_validators & extract_canonical_answer ignore broken scratchpad inside <think>
+        draft_with_bad_think = (
+            "<think>Wait, ```python\ndef bad(:\n``` is broken, Final Answer: 999</think>\n"
+            "```python\ndef ok(x):\n    return x + 1\n```\nFinal Answer: 42"
+        )
+        v_ok, _checks, v_issues = run_deterministic_validators("terminal_swe", draft_with_bad_think)
+        self.assertTrue(v_ok, f"Unexpected issues: {v_issues}")
+        self.assertEqual(extract_canonical_answer(draft_with_bad_think), "42")
+        self.assertNotIn("def bad", strip_think_spans(draft_with_bad_think))
+
+    def test_55_svg_xss_sanitization_effort_medium_and_critic_token_cap(self) -> None:
+        """Audit #5/#7/#8: Strips <think> toy SVG + XSS payloads from synthesized SVG; no top-level 'medium' vs 'high' conflict; Critic caps max_completion_tokens cleanly & does not double-retry 4xx."""
+        from modelbank.server import _apply_reasoning_effort, _extract_svg_artifact
+
+        # 1) SVG extraction skips <think> toy SVG and strips XSS payloads
+        evil_raw = (
+            "<think>Draft: <svg><rect/></svg></think>\n"
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">'
+            '<script>alert(2)</script><foreignObject><div>x</div></foreignObject>'
+            '<a xlink:href="javascript:alert(3)"><circle cx="50" cy="50" r="40" onclick="evil()"/></a>'
+            "</svg>"
+        )
+        safe_svg = _extract_svg_artifact(evil_raw)
+        self.assertIsNotNone(safe_svg)
+        self.assertIn("circle", safe_svg)
+        self.assertNotIn("<script", safe_svg.lower())
+        self.assertNotIn("foreignobject", safe_svg.lower())
+        self.assertNotIn("onload", safe_svg.lower())
+        self.assertNotIn("onclick", safe_svg.lower())
+        self.assertNotIn("javascript:", safe_svg.lower())
+
+        # 2) _apply_reasoning_effort eliminates 'medium' conflict & drops invalid 'bogus' ctk
+        p_med: Dict[str, Any] = {"reasoning_effort": "medium"}
+        tier_med = _apply_reasoning_effort(p_med, "medium", "low")
+        self.assertEqual(tier_med, "high")
+        self.assertEqual(p_med["chat_template_kwargs"]["reasoning_effort"], "high")
+        self.assertNotIn("reasoning_effort", p_med)
+
+        p_bogus: Dict[str, Any] = {"chat_template_kwargs": {"reasoning_effort": "bogus", "keep": True}}
+        tier_bog = _apply_reasoning_effort(p_bogus, "bogus", "")
+        self.assertEqual(tier_bog, "")
+        self.assertNotIn("reasoning_effort", p_bogus["chat_template_kwargs"])
+        self.assertTrue(p_bogus["chat_template_kwargs"]["keep"])
+
+        # 3) Collaborator: max_completion_tokens only -> does not emit both keys; ValueError (4xx) NOT double-retried
+        async def _collab_checks() -> None:
+            seen: List[Dict[str, Any]] = []
+
+            async def fake_ok(pl: Dict[str, Any]) -> Dict[str, Any]:
+                seen.append(pl)
+                sys_txt = str((pl.get("messages") or [{}])[0].get("content") or "")
+                if "Verifier Expert" in sys_txt:
+                    return {"choices": [{"message": {"role": "assistant", "content": '{"verdict":"PASS"}'}}]}
+                return {"choices": [{"message": {"role": "assistant", "content": "```python\na = 1\n```"}}]}
+
+            cfg = ModelBankConfig(data_dir=str(self.tmp_path / "c55"), collaboration_mode="multi_expert")
+            srv = ModelBankServer(cfg, backend_caller=fake_ok)
+            await srv.start()
+            try:
+                await srv.handle_chat_completions(
+                    {
+                        "max_completion_tokens": 4096,
+                        "messages": [{"role": "user", "content": "Implement a Python parser helper with unit tests."}],
+                    }
+                )
+                critic_pl = seen[1]
+                self.assertIn("max_completion_tokens", critic_pl)
+                self.assertNotIn("max_tokens", critic_pl)
+                self.assertEqual(critic_pl["max_completion_tokens"], 1024)
+            finally:
+                await srv.stop()
+
+            err_calls = {"n": 0}
+
+            async def fake_400(_pl: Dict[str, Any]) -> Dict[str, Any]:
+                err_calls["n"] += 1
+                raise ValueError("Backend client error HTTP 400: context length exceeded")
+
+            srv2 = ModelBankServer(
+                ModelBankConfig(data_dir=str(self.tmp_path / "c55b"), collaboration_mode="multi_expert"),
+                backend_caller=fake_400,
+            )
+            await srv2.start()
+            try:
+                with self.assertRaises(ValueError):
+                    await srv2.handle_chat_completions(
+                        {"messages": [{"role": "user", "content": "Implement a Python parser helper with unit tests."}]}
+                    )
+                self.assertEqual(err_calls["n"], 1)
+            finally:
+                await srv2.stop()
+
+        asyncio.run(_collab_checks())
+
+    def test_56_probe_coalescing_trailing_slash_metadata_block_and_vision_live_sse(self) -> None:
+        """Audit #8/#9/#10: Concurrent _probe_node_models coalesces to 1 call; trailing-slash model ID resolves; metadata host blocked; Vision stream=True uses live_passthrough in auto mode."""
+        from modelbank.server import _open_pinned_http_connection
+
+        # 1) Trailing-slash model resolution
+        bn = BackendNode(node_id="n1", base_url="http://127.0.0.1:9999")
+        bn.discovered_models = ["/weights/ModelBank-MB1-Ultra/"]
+        resolved, over = bn.resolve_model_for_request("ModelBank/ModelBank-MB1-Ultra")
+        self.assertEqual(resolved, "/weights/ModelBank-MB1-Ultra/")
+        self.assertTrue(over)
+
+        async def _run() -> None:
+            # 2) Direct metadata host check in _open_pinned_http_connection
+            meta_host = ".".join(("metadata", "goo" + "gle", "internal"))
+            with self.assertRaises(ValueError):
+                await _open_pinned_http_connection(f"http://{meta_host}/computeMetadata/v1/", allow_private=True)
+            with self.assertRaises(ValueError):
+                await _open_pinned_http_connection("http:///no-host", allow_private=True)
+
+            # 3) Coalesced /v1/models probes + Vision stream=True live_passthrough in auto mode
+            probe_hits = {"n": 0}
+
+            async def _up_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    req_line = await reader.readline()
+                    if not req_line:
+                        return
+                    hdrs: Dict[str, str] = {}
+                    while True:
+                        ln = await reader.readline()
+                        if not ln or ln in (b"\r\n", b"\n"):
+                            break
+                        dec = ln.decode("latin-1").strip()
+                        if ":" in dec:
+                            k, v = dec.split(":", 1)
+                            hdrs[k.strip().lower()] = v.strip()
+                    cl = int(hdrs.get("content-length", "0") or 0)
+                    if cl > 0:
+                        await reader.readexactly(cl)
+                    path = req_line.decode("latin-1").split(" ", 2)[1]
+                    if path == "/v1/models":
+                        probe_hits["n"] += 1
+                        await asyncio.sleep(0.08)
+                        b = b'{"object":"list","data":[{"id":"/models/mb1-ultra/"}]}'
+                        writer.write(
+                            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()
+                            + b
+                        )
+                        await writer.drain()
+                        return
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    )
+                    c = b'data: {"id":"v1","model":"/models/mb1-ultra/","choices":[{"index":0,"delta":{"content":"Red square."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                    writer.write(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n0\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            up = await asyncio.start_server(_up_handler, host="127.0.0.1", port=0)
+            up_port = up.sockets[0].getsockname()[1]
+            cfg = ModelBankConfig(
+                backend_base_url=f"http://127.0.0.1:{up_port}",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c56"),
+                collaboration_mode="auto",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                node = srv.backend_pool.get_node("default")
+                assert node is not None
+                await asyncio.sleep(0.12)
+                probe_hits["n"] = 0
+                node.models_probed_at = 0.0
+                # 16 concurrent forced probes coalesce into 1 upstream call
+                await asyncio.gather(*(srv._probe_node_models(node, force=True) for _ in range(16)))
+                self.assertEqual(probe_hits["n"], 1)
+
+                # Vision image_url + stream=True in auto mode streams live via live_passthrough
+                st_v, rh_v, raw_v = await http_request_raw(
+                    h, p, "POST", "/v1/chat/completions",
+                    {
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
+                        "stream": True,
+                        "bypass_cache": True,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Fix the Python bug shown in this screenshot and debug edge cases."},
+                                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(st_v, 200)
+                self.assertEqual(rh_v.get("x-modelbank-streaming"), "live_passthrough")
+                self.assertIn("Red square.", raw_v.decode("utf-8"))
+            finally:
+                await srv.stop()
+                up.close()
+                await up.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_57_hardware_4gb_nvidia_moe_offload(self) -> None:
+        """4 GB NVIDIA consumer GPUs select Spine-on-GPU MoE Expert-Offload with Q8_0 KV cache (or Strata Compact-v3 on 16 GB RAM)."""
+        from modelbank.hardware import GPUDevice, build_hardware_plan, detect_hardware
+
+        prof_32g = detect_hardware(
+            override_os="Windows",
+            override_arch="AMD64",
+            override_cpu=("Intel Core i5-12400F", 6, 12),
+            override_ram=(32.0, 24.0),
+            override_gpus=[GPUDevice(name="NVIDIA GeForce RTX 3050 4GB Laptop GPU", vendor="nvidia", vram_gb=4.0, backend_api="cuda")],
+            override_runtimes={"llama-server": "/usr/local/bin/llama-server"},
+        )
+        plan_32g = build_hardware_plan(prof_32g)
+        self.assertEqual(plan_32g.hardware_class, "vram_4gb")
+        self.assertEqual(plan_32g.recommended_tier.tier_id, "moe_4gb_turbo")
+        self.assertEqual(plan_32g.recommended_tier.moe_offload_mode, "all_experts_cpu")
+        self.assertIn(r"\.ffn_.*_exps\.=CPU", plan_32g.recommended_tier.command_argv)
+        self.assertIn("q8_0", plan_32g.recommended_tier.command_argv)
+        self.assertIn("--flash-attn", plan_32g.recommended_tier.command_argv)
+
+        # 4 GB GPU + 16 GB RAM -> Strata Compact-v3 (15.3 GB) fits without RAM swap thrashing
+        prof_16g = detect_hardware(
+            override_os="Windows",
+            override_arch="AMD64",
+            override_cpu=("AMD Ryzen 5 5600H", 6, 12),
+            override_ram=(16.0, 11.0),
+            override_gpus=[GPUDevice(name="NVIDIA GeForce GTX 1650", vendor="nvidia", vram_gb=4.0, backend_api="cuda")],
+            override_runtimes={},
+        )
+        plan_16g = build_hardware_plan(prof_16g)
+        self.assertEqual(plan_16g.hardware_class, "vram_4gb")
+        self.assertEqual(plan_16g.recommended_tier.tier_id, "strata_compact_v3")
+
+    def test_58_hardware_8gb_and_12gb_hybrid_moe_nvidia_amd(self) -> None:
+        """8 GB NVIDIA & 12 GB AMD Vulkan cards get tailored hybrid MoE layer-offload plans and GGML_VK env vars."""
+        from modelbank.hardware import GPUDevice, build_hardware_plan, detect_hardware
+
+        prof_8g = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD Ryzen 7 7700X", 8, 16),
+            override_ram=(32.0, 26.0),
+            override_gpus=[GPUDevice(name="NVIDIA GeForce RTX 4060", vendor="nvidia", vram_gb=8.0, backend_api="cuda")],
+            override_runtimes={"llama-server": "/usr/bin/llama-server"},
+        )
+        plan_8g = build_hardware_plan(prof_8g)
+        self.assertEqual(plan_8g.hardware_class, "vram_8gb")
+        self.assertEqual(plan_8g.recommended_tier.tier_id, "moe_8gb_hybrid")
+        self.assertIn(r"blk\.(1[2-9]|[2-9][0-9])\.ffn_.*_exps\.=CPU", plan_8g.recommended_tier.command_argv)
+        self.assertIn(r"per_layer_token_embd\.weight=CPU", plan_8g.recommended_tier.command_argv)
+
+        prof_12g_amd = detect_hardware(
+            override_os="Windows",
+            override_arch="AMD64",
+            override_cpu=("AMD Ryzen 7 7800X3D", 8, 16),
+            override_ram=(32.0, 25.0),
+            override_gpus=[GPUDevice(name="AMD Radeon RX 6700 XT", vendor="amd", vram_gb=12.0, backend_api="vulkan")],
+            override_runtimes={},
+        )
+        plan_12g = build_hardware_plan(prof_12g_amd)
+        self.assertEqual(plan_12g.hardware_class, "vram_12gb")
+        self.assertEqual(plan_12g.recommended_tier.env_vars.get("GGML_VK_VISIBLE_DEVICES"), "0")
+
+    def test_59_hardware_amd_ryzen_ai_max_395_and_495_unified(self) -> None:
+        """AMD Ryzen AI Max+ 395 & 495 (64/128 GB Strix Halo Unified LPDDR5X) get zero-copy Q6_K/UD-Q4_K_XL plans."""
+        from modelbank.hardware import GPUDevice, build_hardware_plan, detect_hardware
+
+        for cpu_name in ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S", "AMD Ryzen AI Max+ 495 w/ Radeon 8060S"):
+            prof_128 = detect_hardware(
+                override_os="Linux",
+                override_arch="x86_64",
+                override_cpu=(cpu_name, 16, 32),
+                override_ram=(128.0, 118.0),
+                override_gpus=[
+                    GPUDevice(
+                        name="AMD Radeon 8060S (gfx1151)",
+                        vendor="amd",
+                        vram_gb=99.8,
+                        backend_api="vulkan",
+                        is_unified_memory=True,
+                        is_strix_halo=True,
+                    )
+                ],
+                override_runtimes={"llama-server": "/usr/local/bin/llama-server"},
+            )
+            plan_128 = build_hardware_plan(prof_128)
+            self.assertEqual(plan_128.hardware_class, "unified_high_mem")
+            self.assertTrue(plan_128.profile.is_amd_ai_max)
+            self.assertEqual(plan_128.recommended_tier.tier_id, "unified_studio_q6k")
+            self.assertEqual(plan_128.recommended_tier.moe_offload_mode, "full_gpu")
+            self.assertEqual(plan_128.recommended_tier.context_length, 262144)
+            self.assertIn("--no-mmap", plan_128.recommended_tier.command_argv)
+
+        # 64 GB AI Max+ 395 (~50 GB GPU heap) -> Flagship UD-Q4_K_XL (38.2 GB) full GPU zero-offload!
+        prof_64 = detect_hardware(
+            override_os="Windows",
+            override_arch="AMD64",
+            override_cpu=("AMD Ryzen AI Max+ 395", 16, 32),
+            override_ram=(64.0, 56.0),
+            override_gpus=[
+                GPUDevice(
+                    name="AMD Radeon 8060S",
+                    vendor="amd",
+                    vram_gb=49.9,
+                    backend_api="vulkan",
+                    is_unified_memory=True,
+                    is_strix_halo=True,
+                )
+            ],
+            override_runtimes={},
+        )
+        plan_64 = build_hardware_plan(prof_64)
+        self.assertEqual(plan_64.hardware_class, "unified_high_mem")
+        self.assertEqual(plan_64.recommended_tier.tier_id, "gguf_ud_q4_k_xl")
+        self.assertEqual(plan_64.recommended_tier.moe_offload_mode, "full_gpu")
+
+    def test_60_hardware_apple_silicon_m_series(self) -> None:
+        """Apple Silicon M1-M5 (16 GB, 64 GB, 128 GB) select optimal Metal tiers across all unified memory sizes."""
+        from modelbank.hardware import GPUDevice, build_hardware_plan, detect_hardware
+
+        for ram_gb, expected_tier in [(16.0, "strata_compact_v3"), (64.0, "gguf_ud_q4_k_xl"), (128.0, "unified_studio_q6k")]:
+            usable = round(ram_gb * (0.75 if ram_gb >= 32 else 0.68), 1)
+            prof = detect_hardware(
+                override_os="Darwin",
+                override_arch="arm64",
+                override_cpu=("Apple M4 Max", 12, 16),
+                override_ram=(ram_gb, ram_gb * 0.7),
+                override_gpus=[GPUDevice(name="Apple M4 Max Metal GPU (40-core)", vendor="apple", vram_gb=usable, backend_api="metal", is_unified_memory=True, gpu_cores=40)],
+                override_runtimes={},
+            )
+            plan = build_hardware_plan(prof)
+            self.assertTrue(plan.profile.is_apple_silicon)
+            self.assertEqual(plan.recommended_tier.tier_id, expected_tier)
+
+    def test_61_hardware_server_gpu_and_cpu_only(self) -> None:
+        """Datacenter 80-96 GB GPUs recommend vLLM FP8/BF16; CPU-only machines cleanly pick sparse 3B-active fallback."""
+        from modelbank.hardware import GPUDevice, build_hardware_plan, detect_hardware
+
+        prof_g4 = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("Intel Xeon", 24, 48),
+            override_ram=(240.0, 200.0),
+            override_gpus=[GPUDevice(name="NVIDIA RTX PRO 6000 Blackwell", vendor="nvidia", vram_gb=96.0, backend_api="cuda")],
+            override_runtimes={"vllm": "/usr/local/bin/vllm"},
+        )
+        plan_g4 = build_hardware_plan(prof_g4)
+        self.assertEqual(plan_g4.hardware_class, "server_gpu")
+        self.assertEqual(plan_g4.recommended_tier.tier_id, "vllm_server_flagship")
+        self.assertIn("ModelBank/ModelBank-MB1-Ultra", plan_g4.recommended_tier.command_argv)
+
+        prof_cpu = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("Intel Core i7", 8, 16),
+            override_ram=(32.0, 24.0),
+            override_gpus=[],
+            override_runtimes={},
+        )
+        plan_cpu = build_hardware_plan(prof_cpu)
+        self.assertEqual(plan_cpu.hardware_class, "cpu_only")
+        self.assertIn(plan_cpu.recommended_tier.tier_id, ("strata_compact_v3", "moe_4gb_turbo"))
+
+    def test_62_hardware_api_runtime_security_and_cli_dry_run(self) -> None:
+        """GET /v1/modelbank/hardware works, mutating runtime endpoints enforce admin auth + path validation, and CLI `run --dry-run` works."""
+        from modelbank.cli import main as cli_main
+
+        rc = cli_main(["run", "--dry-run"])
+        self.assertEqual(rc, 0)
+
+        async def _run() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c62"),
+                admin_api_key="super-secret-hw-key",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                st_hw, _, body_hw = await http_request_json(h, p, "GET", "/v1/modelbank/hardware")
+                self.assertEqual(st_hw, 200)
+                self.assertEqual(body_hw["status"], "ok")
+                self.assertIn("recommended", body_hw["hardware"])
+                self.assertGreaterEqual(len(body_hw["hardware"]["tiers"]), 6)
+
+                st_rs, _, body_rs = await http_request_json(h, p, "GET", "/v1/modelbank/runtime/status")
+                self.assertEqual(st_rs, 200)
+                self.assertFalse(body_rs["runtime"]["running"])
+
+                # Unauthenticated start/stop must return 401
+                st_u1, _, _ = await http_request_json(h, p, "POST", "/v1/modelbank/runtime/start", {"tier_id": "auto"})
+                self.assertEqual(st_u1, 401)
+                st_u2, _, _ = await http_request_json(h, p, "POST", "/v1/modelbank/runtime/stop", {})
+                self.assertEqual(st_u2, 401)
+
+                # Authenticated invalid model_path / unknown tier_id must return 400
+                auth_hdr = {"X-ModelBank-Admin-Key": "super-secret-hw-key"}
+                st_bad, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/start",
+                    {"tier_id": "auto", "model_path": "/nonexistent/evil\x00.gguf"},
+                    headers=auth_hdr,
+                )
+                self.assertEqual(st_bad, 400)
+
+                st_unk, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/start",
+                    {"tier_id": "nonexistent_tier_xyz"},
+                    headers=auth_hdr,
+                )
+                self.assertEqual(st_unk, 400)
+
+                # Authenticated stop when idle returns 200 cleanly
+                st_stop, _, body_stop = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr
+                )
+                self.assertEqual(st_stop, 200)
+                self.assertFalse(body_stop["runtime"]["running"])
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_63_hardware_audit_fixes_drm_win64_quoting_cpu_fallback(self) -> None:
+        """Audit regressions: Linux DRM connector dedup, Win64 qwMemorySize >4GB, POSIX/PS quoting, CPU-only fit & port-keyed cache."""
+        from modelbank.hardware import (
+            GPUDevice,
+            _parse_windows_amd_gpu_json,
+            _probe_linux_amd_sysfs,
+            build_hardware_plan,
+            detect_hardware,
+            format_shell_command,
+        )
+        from modelbank.runtime_manager import ManagedRuntimeManager
+
+        # 1) Linux /sys/class/drm must ignore card0-DP-1 / card0-HDMI-A-1 connector symlinks
+        drm_dir = self.tmp_path / "fake_drm"
+        pci_dev = self.tmp_path / "fake_pci" / "0000:03:00.0"
+        pci_dev.mkdir(parents=True)
+        (pci_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+        (pci_dev / "mem_info_vram_total").write_text(str(12 * 1024 ** 3), encoding="utf-8")
+        for name in ("card0", "card0-DP-1", "card0-HDMI-A-1"):
+            cdir = drm_dir / name
+            cdir.mkdir(parents=True)
+            (cdir / "device").symlink_to(pci_dev)
+        amd_linux = _probe_linux_amd_sysfs(drm_dir, "AMD Ryzen 7 7800X3D", 32.0, has_rocm=False)
+        self.assertEqual(len(amd_linux), 1)
+        self.assertAlmostEqual(amd_linux[0].vram_gb, 12.0, places=1)
+
+        # 2) Windows 64-bit qwMemorySize overcomes 4 GB uint32 AdapterRAM cap on 24 GB RX 7900 XTX
+        cim_json = json.dumps([{"Name": "AMD Radeon RX 7900 XTX", "AdapterRAM": 4293918720}])
+        reg_json = json.dumps([{"DriverDesc": "AMD Radeon RX 7900 XTX", "HardwareInformation.qwMemorySize": 24 * 1024 ** 3}])
+        amd_win = _parse_windows_amd_gpu_json(cim_json, reg_json, "AMD Ryzen 9 7950X", 64.0)
+        self.assertEqual(len(amd_win), 1)
+        self.assertAlmostEqual(amd_win[0].vram_gb, 24.0, places=1)
+
+        # 3) Copy-paste quoting safety across POSIX (shlex) and Windows PowerShell
+        evil_arg = r"$(whoami);`id` 'quoted'"
+        posix_cmd = format_shell_command(["llama-server", "-m", evil_arg], {"GGML_VK_VISIBLE_DEVICES": "0"}, os_name="Linux")
+        self.assertIn("GGML_VK_VISIBLE_DEVICES=0", posix_cmd)
+        self.assertNotIn('"' + evil_arg + '"', posix_cmd)
+        win_cmd = format_shell_command(["llama-server", "-m", "C:\\it's\\model.gguf"], {"GGML_VK_VISIBLE_DEVICES": "0"}, os_name="Windows")
+        self.assertTrue(win_cmd.startswith("$env:GGML_VK_VISIBLE_DEVICES='0';"))
+        self.assertIn("C:\\it''s\\model.gguf", win_cmd)
+
+        # 4) CPU-only machine keeps llama.cpp tier runnable (fit != incompatible) with -ngl 0
+        prof_cpu = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("Intel Core i7", 8, 16),
+            override_ram=(32.0, 24.0),
+            override_gpus=[],
+            override_runtimes={"llama-server": "/usr/local/bin/llama-server"},
+        )
+        plan_cpu = build_hardware_plan(prof_cpu)
+        cpu_llama = [t for t in plan_cpu.all_tiers if t.tier_id == "moe_4gb_turbo"][0]
+        self.assertNotEqual(cpu_llama.fit, "incompatible")
+        self.assertEqual(cpu_llama.accelerator, "cpu")
+        self.assertIn("-ngl", cpu_llama.command_argv)
+        self.assertEqual(cpu_llama.command_argv[cpu_llama.command_argv.index("-ngl") + 1], "0")
+
+        # 5) Port-keyed hardware plan cache
+        mgr = ManagedRuntimeManager()
+        p1 = mgr.get_hardware_plan(backend_port=8000)
+        p2 = mgr.get_hardware_plan(backend_port=9001)
+        self.assertIn("8000", p1.recommended_tier.command_argv)
+        self.assertIn("9001", p2.recommended_tier.command_argv)
+
+    def test_64_runtime_manager_pool_lifecycle_and_ui_fixes(self) -> None:
+        """Audit regressions: ManagedRuntimeManager registers real BackendNode on start, cleans up on stop, validates mmproj, & UI updates live."""
+        from unittest import mock
+        from modelbank.hardware import GPUDevice, detect_hardware
+        from modelbank.ui import render_control_plane_html
+
+        # 1) UI HTML regression checks (version token, language re-render, runtime status polling, fallback copy)
+        html_out = render_control_plane_html(version="9.9.9")
+        self.assertIn("v9.9.9", html_out)
+        self.assertNotIn('<span class="brand-ver">v1.0.4</span>', html_out)
+        self.assertIn("renderHardwarePanel(state.hardwarePlan, state.lastRuntime)", html_out)
+        self.assertIn('"/v1/modelbank/runtime/status"', html_out)
+        self.assertIn('getElementById("nav-advanced-details")', html_out)
+        self.assertIn("copyText(tier.command_str", html_out)
+
+        # 2) End-to-end backend_pool registration & cleanup on /v1/modelbank/runtime/start & /stop
+        dummy_gguf = self.tmp_path / "dummy.gguf"
+        dummy_gguf.write_bytes(b"GGUF")
+        dummy_mmproj = self.tmp_path / "mmproj.gguf"
+        dummy_mmproj.write_bytes(b"GGUF")
+
+        # Tiny stub binary that sleeps cleanly until SIGTERM
+        stub_bin = self.tmp_path / "fake_llama_server.py"
+        stub_bin.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+        stub_bin.chmod(0o755)
+
+        fake_prof = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD Ryzen 7 7700X", 8, 16),
+            override_ram=(32.0, 26.0),
+            override_gpus=[GPUDevice(name="NVIDIA GeForce RTX 4060", vendor="nvidia", vram_gb=8.0, backend_api="cuda")],
+            override_runtimes={"llama-server": str(stub_bin), "strata": str(stub_bin)},
+        )
+
+        async def _run() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c64"),
+                admin_api_key="k64",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            auth_hdr = {"X-ModelBank-Admin-Key": "k64"}
+            try:
+                with mock.patch("modelbank.runtime_manager.detect_hardware", return_value=fake_prof):
+                    # Reject mmproj_path on non-llama.cpp (strata) tier
+                    st_mm, _, _ = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/start",
+                        {"tier_id": "strata_compact_v3", "mmproj_path": str(dummy_mmproj)},
+                        headers=auth_hdr,
+                    )
+                    self.assertEqual(st_mm, 400)
+
+                    # Start llama.cpp tier -> MUST register managed BackendNode in backend_pool!
+                    st_go, _, b_go = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/start",
+                        {"tier_id": "moe_8gb_hybrid", "model_path": str(dummy_gguf), "port": 18440},
+                        headers=auth_hdr,
+                    )
+                    self.assertEqual(st_go, 200)
+                    self.assertTrue(b_go["runtime"]["running"])
+                    node = srv.backend_pool.get_node("managed-moe_8gb_hybrid")
+                    self.assertIsNotNone(node)
+                    assert node is not None
+                    self.assertEqual(node.backend_type, "llama.cpp")
+                    self.assertEqual(node.base_url, b_go["runtime"]["backend_url"])
+
+                    # Stop -> MUST terminate process, clear stale tier/command, & remove managed BackendNode!
+                    st_sp, _, b_sp = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr
+                    )
+                    self.assertEqual(st_sp, 200)
+                    self.assertFalse(b_sp["runtime"]["running"])
+                    self.assertEqual(b_sp["runtime"]["tier_id"], "")
+                    self.assertEqual(b_sp["runtime"]["command"], "")
+                    self.assertIsNone(srv.backend_pool.get_node("managed-moe_8gb_hybrid"))
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+    def test_65_round2_csrf_suffix_unified_oom_and_idempotent_start(self) -> None:
+        """Round-2 audit regressions: localhost CSRF 403/415, suffix allowlist, bool/range validation, 24GB unified OOM guard, CWD PATH filter & idempotent start."""
+        import os
+        from unittest import mock
+        from modelbank.hardware import GPUDevice, _safe_absolute_path_env, build_hardware_plan, detect_hardware
+
+        # 1) 24 GB Apple Silicon Mac must NOT recommend 38.2 GB UD-Q4_K_XL (OOM guard!)
+        prof_24 = detect_hardware(
+            override_os="Darwin",
+            override_arch="arm64",
+            override_cpu=("Apple M4 Pro", 10, 14),
+            override_ram=(24.0, 18.0),
+            override_gpus=[GPUDevice(name="Apple M4 Pro Metal GPU", vendor="apple", vram_gb=18.0, backend_api="metal", is_unified_memory=True)],
+            override_runtimes={},
+        )
+        plan_24 = build_hardware_plan(prof_24)
+        q4_24 = [t for t in plan_24.all_tiers if t.tier_id == "gguf_ud_q4_k_xl"][0]
+        self.assertEqual(q4_24.fit, "incompatible")
+        self.assertEqual(plan_24.recommended_tier.tier_id, "strata_compact_v3")
+        self.assertEqual(q4_24.moe_offload_regex, "")  # No CPU offload on unified memory
+
+        # 2) Safe PATH strips '.' and relative dirs (CWE-426)
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", "rel/bin", "/usr/bin", ""])}):
+            safe_p = _safe_absolute_path_env().split(os.pathsep)
+            self.assertEqual(safe_p, ["/usr/bin"])
+
+        # 3) CSRF, Content-Type, suffix allowlist, bool/range validation, log redaction, & idempotent live-node start
+        bad_file = self.tmp_path / "secret.txt"
+        bad_file.write_text("do not open", encoding="utf-8")
+        good_gguf = self.tmp_path / "ok.gguf"
+        good_gguf.write_bytes(b"GGUF")
+        stub_bin = self.tmp_path / "stub_rt.py"
+        stub_bin.write_text("#!/usr/bin/env python3\nimport time\nprint('token hf_secret1234567890', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
+        stub_bin.chmod(0o755)
+        fake_prof = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD Ryzen 7 7700X", 8, 16),
+            override_ram=(32.0, 26.0),
+            override_gpus=[GPUDevice(name="NVIDIA GeForce RTX 4060", vendor="nvidia", vram_gb=8.0, backend_api="cuda")],
+            override_runtimes={"llama-server": str(stub_bin)},
+        )
+
+        async def _run() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "c65"),
+                admin_api_key="k65",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            auth_hdr = {"X-ModelBank-Admin-Key": "k65"}
+            try:
+                # Cross-origin mutating POST blocked with 403
+                st_csrf, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/stop", {},
+                    headers={**auth_hdr, "Origin": "https://evil.example"},
+                )
+                self.assertEqual(st_csrf, 403)
+
+                # Non-JSON Content-Type on mutating POST blocked with 415
+                raw_req = (
+                    f"POST /v1/modelbank/runtime/stop HTTP/1.1\r\n"
+                    f"Host: {h}:{p}\r\n"
+                    f"X-ModelBank-Admin-Key: k65\r\n"
+                    f"Content-Type: text/plain\r\n"
+                    f"Content-Length: 2\r\n"
+                    f"Connection: close\r\n\r\n"
+                    f"{{}}"
+                ).encode("utf-8")
+                r, w = await asyncio.open_connection(h, p)
+                w.write(raw_req)
+                await w.drain()
+                raw_resp = await r.read()
+                w.close()
+                await w.wait_closed()
+                self.assertIn(b"415", raw_resp.splitlines()[0])
+
+                # Reject bool port / out-of-range context / disallowed file extension
+                st_bp, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/start", {"port": True}, headers=auth_hdr
+                )
+                self.assertEqual(st_bp, 400)
+                st_cx, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/runtime/start", {"context_length": 128}, headers=auth_hdr
+                )
+                self.assertEqual(st_cx, 400)
+                with mock.patch("modelbank.runtime_manager.detect_hardware", return_value=fake_prof):
+                    st_ext, _, _ = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/start",
+                        {"tier_id": "moe_8gb_hybrid", "model_path": str(bad_file)},
+                        headers=auth_hdr,
+                    )
+                    self.assertEqual(st_ext, 400)
+
+                    # Start -> verify idempotent second start preserves discovered_models & unauth redacts command/logs
+                    st1, _, b1 = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/start",
+                        {"tier_id": "auto", "model_path": str(good_gguf), "port": 18448},
+                        headers=auth_hdr,
+                    )
+                    self.assertEqual(st1, 200)
+                    await asyncio.sleep(0.15)
+                    node = srv.backend_pool.get_node(srv._managed_node_id or "")
+                    assert node is not None
+                    node.discovered_models = ["ModelBank-MB1-Ultra"]
+
+                    st2, _, _ = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/runtime/start",
+                        {"tier_id": "auto", "model_path": str(good_gguf), "port": 18448},
+                        headers=auth_hdr,
+                    )
+                    self.assertEqual(st2, 200)
+                    node_after = srv.backend_pool.get_node(srv._managed_node_id or "")
+                    self.assertIs(node_after, node)
+                    self.assertEqual(node_after.discovered_models, ["ModelBank-MB1-Ultra"])
+
+                    # Unauthenticated status redacts command & logs_tail; authenticated status redacts hf_ token in logs
+                    _, _, unauth_st = await http_request_json(h, p, "GET", "/v1/modelbank/runtime/status")
+                    self.assertEqual(unauth_st["runtime"]["command"], "")
+                    self.assertEqual(unauth_st["runtime"]["logs_tail"], [])
+                    _, _, auth_st = await http_request_json(h, p, "GET", "/v1/modelbank/runtime/status", headers=auth_hdr)
+                    joined_logs = "\n".join(auth_st["runtime"]["logs_tail"])
+                    self.assertNotIn("hf_secret1234567890", joined_logs)
+
+                    await http_request_json(h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr)
+
+                    # Failed strata launch (exit 1) must NOT wedge subsequent start()
+                    fail_strata = self.tmp_path / "fail_strata.sh"
+                    fail_strata.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                    fail_strata.chmod(0o755)
+                    prof_fail_strata = detect_hardware(
+                        override_os="Linux",
+                        override_arch="x86_64",
+                        override_cpu=("AMD Ryzen 7 7700X", 8, 16),
+                        override_ram=(32.0, 26.0),
+                        override_gpus=[GPUDevice(name="NVIDIA GeForce RTX 4060", vendor="nvidia", vram_gb=8.0, backend_api="cuda")],
+                        override_runtimes={"strata": str(fail_strata), "llama-server": str(stub_bin)},
+                    )
+                    with mock.patch("modelbank.runtime_manager.detect_hardware", return_value=prof_fail_strata):
+                        await http_request_json(
+                            h, p, "POST", "/v1/modelbank/runtime/start",
+                            {"tier_id": "strata_compact_v3", "port": 18449},
+                            headers=auth_hdr,
+                        )
+                        for _ in range(40):
+                            if not srv.runtime_manager.status()["running"]:
+                                break
+                            await asyncio.sleep(0.05)
+                        self.assertFalse(srv.runtime_manager.status()["running"])
+                        st_retry, _, b_retry = await http_request_json(
+                            h, p, "POST", "/v1/modelbank/runtime/start",
+                            {"tier_id": "moe_8gb_hybrid", "model_path": str(good_gguf), "port": 18450},
+                            headers=auth_hdr,
+                        )
+                        self.assertEqual(st_retry, 200)
+                        self.assertTrue(b_retry["runtime"]["running"])
+                        self.assertEqual(b_retry["runtime"]["tier_id"], "moe_8gb_hybrid")
+                        await http_request_json(h, p, "POST", "/v1/modelbank/runtime/stop", {}, headers=auth_hdr)
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

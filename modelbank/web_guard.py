@@ -565,7 +565,7 @@ class SearXNGProvider(BaseSearchProvider):
         opener = make_safe_urllib_opener(allow_private=self.allow_private, block_redirects=False)
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "ModelBank/1.0.3", "Accept": "application/json"},
+            headers={"User-Agent": "ModelBank/1.0.4", "Accept": "application/json"},
         )
         with opener.open(req, timeout=self.timeout_s) as resp:
             if getattr(resp, "status", 200) >= 400:
@@ -615,7 +615,7 @@ class DuckDuckGoLiteProvider(BaseSearchProvider):
             "https://lite.duckduckgo.com/lite/",
             data=data,
             headers={
-                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0.3)",
+                "User-Agent": "Mozilla/5.0 (compatible; ModelBank/1.0.4)",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )
