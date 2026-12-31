@@ -221,7 +221,7 @@ class ModelBankConfig:
     min_free_disk_pct: float = 15.0  # Auto-reserve host SSD when BOTH <15% AND <min_free_disk_gb free
     min_free_disk_gb: float = 10.0   # Hard SSD headroom floor (GB); freezes cache growth below floor
     min_free_ram_pct: float = 20.0   # Auto-reserve >=20% host RAM for OS + GPU/CPU inference runtime
-    web_timeout_s: float = 3.0
+    web_timeout_s: float = 4.5
     auto_detect_network: bool = True
     network_probe_timeout_s: float = 0.8
     cb_failure_threshold: int = 3

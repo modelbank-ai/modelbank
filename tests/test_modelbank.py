@@ -7020,6 +7020,126 @@ Accelerator type: v6e
 
         asyncio.run(_run())
 
+    def test_72_omni_zero_key_federated_web_expert(self) -> None:
+        """Default WebGuard gateway uses zero-key 7-source federated search with multilingual routing, RRF fusion, XXE safety, and partial-outage resilience."""
+        from modelbank import (
+            ArxivAPIProvider,
+            BaseSearchProvider,
+            BingRSSProvider,
+            CrashProofWebGateway,
+            DiskEvolveStore,
+            GitHubRepoAPIProvider,
+            HackerNewsAlgoliaProvider,
+            HuggingFaceHubAPIProvider,
+            OmniZeroKeySearchProvider,
+            SearchSnippet,
+            WikipediaAPIProvider,
+            classify_omni_query,
+        )
+
+        # 1. Multilingual & domain-aware query classification (zero API keys)
+        lang_zh, srcs_zh = classify_omni_query("2026年 Qwen4-35B-A3B 量化模型最新进展")
+        self.assertEqual(lang_zh, "zh")
+        self.assertIn("bing_rss", srcs_zh)
+        self.assertIn("huggingface", srcs_zh)
+
+        lang_sci, srcs_sci = classify_omni_query("attention mechanism theorem arxiv paper")
+        self.assertEqual(lang_sci, "en")
+        self.assertIn("arxiv", srcs_sci)
+        self.assertIn("wikipedia", srcs_sci)
+
+        lang_ja, srcs_ja = classify_omni_query("東京の最新の天気ニュース")
+        self.assertEqual(lang_ja, "ja")
+        self.assertIn("wikipedia", srcs_ja)
+
+        # 2. Defensive XML / JSON parsers (including DOCTYPE stripping for XXE safety)
+        rss_xml = b"""<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "bad">]><rss><channel>
+        <item><title><b>Qwen4</b> Release</title><link>https://example.org/qwen4?utm_source=rss</link>
+        <description>Open-weight MoE &amp; 1M context</description><pubDate>2026-12-31</pubDate></item></channel></rss>"""
+        rss_res = BingRSSProvider.parse_rss(rss_xml, max_results=3)
+        self.assertEqual(len(rss_res), 1)
+        self.assertIn("Qwen4", rss_res[0].title)
+        self.assertIn("2026-12-31", rss_res[0].content)
+
+        atom_xml = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+        <title>Sparse STE Merging</title><id>https://arxiv.org/abs/2612.00001</id>
+        <published>2026-12-30T00:00:00Z</published><summary>Zero-KL BF16 merge.</summary></entry></feed>"""
+        arxiv_res = ArxivAPIProvider.parse_atom(atom_xml, max_results=3)
+        self.assertEqual(len(arxiv_res), 1)
+        self.assertEqual(arxiv_res[0].url, "https://arxiv.org/abs/2612.00001")
+
+        wiki_res = WikipediaAPIProvider.parse_json(
+            {"query": {"search": [{"title": "混合专家模型", "snippet": "一种<span>稀疏</span>架构"}]}},
+            "zh",
+        )
+        self.assertEqual(len(wiki_res), 1)
+        self.assertIn("zh.wikipedia.org/wiki/", wiki_res[0].url)
+
+        hn_res = HackerNewsAlgoliaProvider.parse_json(
+            {"hits": [{"title": "ModelBank Launch", "objectID": "999", "points": 420, "created_at": "2026-12-31T10:00:00Z"}]}
+        )
+        self.assertEqual(len(hn_res), 1)
+        self.assertIn("420 pts", hn_res[0].content)
+
+        gh_res = GitHubRepoAPIProvider.parse_json(
+            {"items": [{"full_name": "modelbank-ai/modelbank", "html_url": "https://github.com/modelbank-ai/modelbank", "description": "Engine", "stargazers_count": 1000, "language": "Python", "pushed_at": "2026-12-31T12:00:00Z"}]}
+        )
+        self.assertEqual(len(gh_res), 1)
+        self.assertIn("1000 stars", gh_res[0].content)
+
+        hf_res = HuggingFaceHubAPIProvider.parse_json(
+            [{"id": "Qwen/Qwen4-35B-A3B", "downloads": 620000, "likes": 1500, "lastModified": "2026-12-08T06:25:00Z", "pipeline_tag": "text-generation", "tags": ["moe"]}]
+        )
+        self.assertEqual(len(hf_res), 1)
+        self.assertEqual(hf_res[0].url, "https://huggingface.co/Qwen/Qwen4-35B-A3B")
+
+        # 3. Default CrashProofWebGateway selects OmniZeroKeySearchProvider with zero API keys
+        cfg = ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "omni_web_data"))
+        store = DiskEvolveStore(cfg.data_dir)
+        gw = CrashProofWebGateway(config=cfg, store=store)
+        self.assertIsInstance(gw.provider, OmniZeroKeySearchProvider)
+
+        # 4. Partial-outage resilience + RRF corroboration boost + total-outage error propagation
+        class _FastProvider(BaseSearchProvider):
+            def __init__(self, items):
+                self.items = items
+
+            async def search(self, query: str, max_results: int = 5):
+                return self.items[:max_results]
+
+        class _BrokenProvider(BaseSearchProvider):
+            async def search(self, query: str, max_results: int = 5):
+                raise RuntimeError("simulated upstream failure")
+
+        async def _run() -> None:
+            shared_url_a = SearchSnippet("Shared Doc", "https://docs.python.org/3/library/asyncio?utm_medium=web", "Short")
+            shared_url_b = SearchSnippet("Shared Doc", "https://docs.python.org/3/library/asyncio/", "Much richer corroborated paragraph about asyncio.")
+            solo_top = SearchSnippet("Solo Hit", "https://example.com/solo", "Only in one source")
+            omni = OmniZeroKeySearchProvider(
+                timeout_s=2.0,
+                providers={
+                    "bing_rss": _FastProvider([solo_top, shared_url_a]),
+                    "ddg_lite": _BrokenProvider(),
+                    "wikipedia": _FastProvider([shared_url_b]),
+                    "hn_algolia": _BrokenProvider(),
+                },
+            )
+            fused = await omni.search("general test query", max_results=5)
+            # Corroborated URL deduplicated & ranked #1 with the richer snippet body!
+            self.assertEqual(len(fused), 2)
+            self.assertEqual(fused[0].url, "https://docs.python.org/3/library/asyncio/")
+            self.assertIn("corroborated", fused[0].content)
+
+            # Total outage raises cleanly so circuit breaker trips
+            all_down = OmniZeroKeySearchProvider(
+                timeout_s=1.0,
+                providers={"bing_rss": _BrokenProvider(), "ddg_lite": _BrokenProvider()},
+            )
+            with self.assertRaises(RuntimeError):
+                await all_down.search("general test query", max_results=3)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

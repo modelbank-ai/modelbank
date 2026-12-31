@@ -10,6 +10,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -17,10 +18,51 @@ from .config import ModelBankConfig, make_safe_urllib_opener, validate_outbound_
 from .storage import DiskEvolveStore, tokenize_multilingual
 
 _MAX_WEB_RESP_BYTES = 4 * 1024 * 1024
+_XML_DOCTYPE_RE = re.compile(
+    r"<!DOCTYPE\b[^>\[]*(?:\[[\s\S]*?\])?\s*>|<!ENTITY\b[^>]*>", re.IGNORECASE
+)
 _EVIDENCE_DELIMITER_RE = re.compile(
     r"</?(?:untrusted_web_evidence|verified_experience_memory)[^>]*>",
     re.IGNORECASE,
 )
+
+
+def _safe_parse_xml(raw_bytes: bytes) -> ET.Element:
+    """Parse RSS/Atom XML defensively by rejecting/stripping DOCTYPE/ENTITY declarations."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    cleaned = _XML_DOCTYPE_RE.sub("", text)
+    return ET.fromstring(cleaned)
+
+
+def _el_text(parent: ET.Element, tag: str, ns: Optional[Dict[str, str]] = None) -> str:
+    el = parent.find(tag, ns) if ns else parent.find(tag)
+    if el is None:
+        return ""
+    return "".join(el.itertext())
+
+
+def _strip_html_tags(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", " ", text or "")).strip()
+
+
+def _canonicalize_url(url: str) -> str:
+    """Normalize URLs for cross-source RRF deduplication (strip tracking query params & trailing slash)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(raw)
+        qs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=False)
+            if not k.lower().startswith(("utm_", "fbclid", "gclid", "ref", "spm"))
+        ]
+        norm_path = p.path.rstrip("/") or "/"
+        return urllib.parse.urlunsplit(
+            (p.scheme.lower(), p.netloc.lower(), norm_path, urllib.parse.urlencode(qs), "")
+        )
+    except Exception:
+        return raw.rstrip("/").lower()
 
 
 # ----------------------------------------------------------------------
@@ -644,6 +686,556 @@ class DuckDuckGoLiteProvider(BaseSearchProvider):
         return await asyncio.to_thread(self._fetch_sync, query, max_results)
 
 
+class BingRSSProvider(BaseSearchProvider):
+    """Zero-API-key Bing Search public RSS provider (fast EN/ZH/multilingual live web)."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def parse_rss(raw_bytes: bytes, max_results: int = 5) -> List[SearchSnippet]:
+        root = _safe_parse_xml(raw_bytes)
+        out: List[SearchSnippet] = []
+        for item in root.findall(".//item")[:max_results]:
+            title = _strip_html_tags(_el_text(item, "title"))
+            link = _el_text(item, "link").strip()
+            desc = _strip_html_tags(_el_text(item, "description"))
+            pub = _el_text(item, "pubDate").strip()
+            body = f"[{pub}] {desc}".strip() if pub else desc
+            if title or link or body:
+                out.append(SearchSnippet(title=title, url=link, content=body))
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"format": "rss", "q": query})
+        url = f"https://www.bing.com/search?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"BingRSS HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError(f"BingRSS response exceeded {self.max_resp_bytes} bytes")
+        return self.parse_rss(raw, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class BingNewsRSSProvider(BaseSearchProvider):
+    """Zero-API-key Bing News public RSS provider for real-time breaking web & tech news."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"format": "rss", "q": query})
+        url = f"https://www.bing.com/news/search?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"BingNewsRSS HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError("BingNewsRSS response too large")
+        return BingRSSProvider.parse_rss(raw, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class GoogleNewsRSSProvider(BaseSearchProvider):
+    """Zero-API-key Google News public RSS provider (auto-localized ZH/JA/KO/EN real-time news)."""
+
+    _LOCALE_MAP: Dict[str, Tuple[str, str, str]] = {
+        "zh": ("zh-CN", "CN", "CN:zh-Hans"),
+        "ja": ("ja", "JP", "JP:ja"),
+        "ko": ("ko", "KR", "KR:ko"),
+        "ru": ("ru", "RU", "RU:ru"),
+        "ar": ("ar", "EG", "EG:ar"),
+        "en": ("en-US", "US", "US:en"),
+    }
+
+    def __init__(
+        self,
+        lang: str = "en",
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.lang = lang
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    def _fetch_sync(self, query: str, max_results: int, lang: Optional[str] = None) -> List[SearchSnippet]:
+        hl, gl, ceid = self._LOCALE_MAP.get(lang or self.lang, self._LOCALE_MAP["en"])
+        qs = urllib.parse.urlencode({"q": query, "hl": hl, "gl": gl, "ceid": ceid})
+        url = f"https://news.google.com/rss/search?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"GoogleNewsRSS HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError("GoogleNewsRSS response too large")
+        return BingRSSProvider.parse_rss(raw, max_results=max_results)
+
+    async def search(
+        self, query: str, max_results: int = 5, lang: Optional[str] = None
+    ) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results, lang)
+
+
+class WikipediaAPIProvider(BaseSearchProvider):
+    """Zero-API-key official Wikimedia Action API provider (auto-matched to query script/language)."""
+
+    def __init__(
+        self,
+        lang: str = "en",
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.lang = re.sub(r"[^a-z\-]", "", (lang or "en").lower()) or "en"
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def parse_json(payload: Dict[str, Any], lang: str, max_results: int = 3) -> List[SearchSnippet]:
+        hits = ((payload.get("query") or {}).get("search") or [])[:max_results]
+        out: List[SearchSnippet] = []
+        for h in hits:
+            title = str(h.get("title") or "").strip()
+            snippet = _strip_html_tags(str(h.get("snippet") or ""))
+            if not title:
+                continue
+            slug = urllib.parse.quote(title.replace(" ", "_"))
+            out.append(
+                SearchSnippet(
+                    title=f"{title} — Wikipedia ({lang})",
+                    url=f"https://{lang}.wikipedia.org/wiki/{slug}",
+                    content=snippet,
+                )
+            )
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int, lang: Optional[str] = None) -> List[SearchSnippet]:
+        use_lang = re.sub(r"[^a-z\-]", "", (lang or self.lang).lower()) or "en"
+        qs = urllib.parse.urlencode(
+            {
+                "action": "query",
+                "list": "search",
+                "format": "json",
+                "srlimit": max(1, min(10, int(max_results))),
+                "srsearch": query,
+            }
+        )
+        url = f"https://{use_lang}.wikipedia.org/w/api.php?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/json",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"Wikipedia HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError("Wikipedia response too large")
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        return self.parse_json(payload, use_lang, max_results=max_results)
+
+    async def search(
+        self, query: str, max_results: int = 3, lang: Optional[str] = None
+    ) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results, lang)
+
+
+class ArxivAPIProvider(BaseSearchProvider):
+    """Zero-API-key official arXiv Atom API provider for scientific & AI research papers."""
+
+    _ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
+
+    def __init__(
+        self,
+        timeout_s: float = 3.2,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @classmethod
+    def parse_atom(cls, raw_bytes: bytes, max_results: int = 3) -> List[SearchSnippet]:
+        root = _safe_parse_xml(raw_bytes)
+        out: List[SearchSnippet] = []
+        for entry in root.findall("a:entry", cls._ATOM_NS)[:max_results]:
+            title = " ".join(_el_text(entry, "a:title", cls._ATOM_NS).split())
+            link = _el_text(entry, "a:id", cls._ATOM_NS).strip()
+            summary = " ".join(_el_text(entry, "a:summary", cls._ATOM_NS).split())
+            published = _el_text(entry, "a:published", cls._ATOM_NS)[:10]
+            if title and link:
+                body = f"[{published}] {summary[:380]}".strip() if published else summary[:380]
+                out.append(SearchSnippet(title=title, url=link, content=body))
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode(
+            {
+                "search_query": f"all:{query}",
+                "start": 0,
+                "max_results": max(1, min(8, int(max_results))),
+            }
+        )
+        url = f"https://export.arxiv.org/api/query?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "ModelBank/2.1 (+https://modelbank.ai)"}
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"arXiv HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError("arXiv response too large")
+        return self.parse_atom(raw, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 3) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class HackerNewsAlgoliaProvider(BaseSearchProvider):
+    """Zero-API-key official HN Algolia public JSON API for real-time tech/AI discussions."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def parse_json(payload: Dict[str, Any], max_results: int = 3) -> List[SearchSnippet]:
+        out: List[SearchSnippet] = []
+        for h in (payload.get("hits") or [])[:max_results]:
+            title = str(h.get("title") or h.get("story_title") or "").strip()
+            oid = str(h.get("objectID") or "").strip()
+            url = str(h.get("url") or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")).strip()
+            pts = h.get("points")
+            created = str(h.get("created_at") or "")[:10]
+            story_txt = _strip_html_tags(str(h.get("story_text") or h.get("comment_text") or ""))[:260]
+            meta = f"[{created} | HN {pts} pts]" if pts is not None else f"[{created} | HN]"
+            if title and url:
+                out.append(SearchSnippet(title=title, url=url, content=f"{meta} {story_txt}".strip()))
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"query": query, "hitsPerPage": max(1, min(8, int(max_results)))})
+        url = f"https://hn.algolia.com/api/v1/search?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "ModelBank/2.1 (+https://modelbank.ai)", "Accept": "application/json"}
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"HN Algolia HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        return self.parse_json(payload, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 3) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class GitHubRepoAPIProvider(BaseSearchProvider):
+    """Zero-API-key official GitHub public repository search API for live open-source projects."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def parse_json(payload: Dict[str, Any], max_results: int = 3) -> List[SearchSnippet]:
+        out: List[SearchSnippet] = []
+        for item in (payload.get("items") or [])[:max_results]:
+            full_name = str(item.get("full_name") or "").strip()
+            url = str(item.get("html_url") or "").strip()
+            desc = str(item.get("description") or "").strip()
+            stars = item.get("stargazers_count", 0)
+            lang = item.get("language") or "unknown"
+            updated = str(item.get("pushed_at") or item.get("updated_at") or "")[:10]
+            if full_name and url:
+                out.append(
+                    SearchSnippet(
+                        title=f"{full_name} (GitHub)",
+                        url=url,
+                        content=f"[{updated} | {stars} stars | {lang}] {desc}".strip(),
+                    )
+                )
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"q": query, "per_page": max(1, min(6, int(max_results)))})
+        url = f"https://api.github.com/search/repositories?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"GitHub HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        return self.parse_json(payload, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 3) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class HuggingFaceHubAPIProvider(BaseSearchProvider):
+    """Zero-API-key official HuggingFace Hub public models API for live AI model releases."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def parse_json(payload: Any, max_results: int = 3) -> List[SearchSnippet]:
+        items = payload if isinstance(payload, list) else []
+        out: List[SearchSnippet] = []
+        for m in items[:max_results]:
+            mid = str(m.get("id") or "").strip()
+            if not mid:
+                continue
+            dl = m.get("downloads", 0)
+            likes = m.get("likes", 0)
+            mod = str(m.get("lastModified") or "")[:10]
+            pipe = str(m.get("pipeline_tag") or "")
+            tags = ", ".join(str(t) for t in (m.get("tags") or [])[:5])
+            out.append(
+                SearchSnippet(
+                    title=f"{mid} — HuggingFace",
+                    url=f"https://huggingface.co/{mid}",
+                    content=f"[{mod} | {dl} downloads | {likes} likes | {pipe}] tags: {tags}".strip(),
+                )
+            )
+        return out
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"search": query, "limit": max(1, min(6, int(max_results)))})
+        url = f"https://huggingface.co/api/models?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "ModelBank/2.1 (+https://modelbank.ai)", "Accept": "application/json"}
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"HuggingFace HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        return self.parse_json(payload, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 3) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+_OMNI_AI_MODEL_RE = re.compile(
+    r"\b(?:qwen\d*|deepseek|llama|gguf|fp8|bf16|vllm|unsloth|huggingface|lora|grpo|moe|llm|transformer|benchmark|aime|swe-?bench|mmlu)\b|"
+    r"大模型|权重|量化|开源模型|推理框架|微调",
+    re.IGNORECASE,
+)
+_OMNI_CODE_DEV_RE = re.compile(
+    r"\b(?:github|python|rust|golang|typescript|react|next\.?js|pytorch|jax|cuda|docker|kubernetes|linux|api|sdk|cli|pip|npm|cargo|cve|bug|error|release)\b|"
+    r"源码|仓库|报错|框架|部署|开源项目|安装",
+    re.IGNORECASE,
+)
+_OMNI_SCIENCE_RE = re.compile(
+    r"\b(?:arxiv|paper|theorem|algorithm|quantum|neural|physics|biology|chemistry|proof|dataset|preprint|citation|survey)\b|"
+    r"论文|算法|定理|公式|综述|实验|原理",
+    re.IGNORECASE,
+)
+
+
+def _extract_ascii_entity_query(query: str) -> str:
+    """Extract ASCII model/repo/tech identifiers from multilingual queries for HF/GitHub/arXiv/HN APIs."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9._/\-]{1,40}", query or "")
+    return " ".join(tokens[:5]).strip()
+
+
+def classify_omni_query(query: str) -> Tuple[str, List[str]]:
+    """Classify query language & target zero-key federated sources (<=4 parallel sources per query)."""
+    q = (query or "").strip()
+    # Script-based language detection for native Wikipedia & localized News RSS targeting
+    if re.search(r"[\u3040-\u30ff]", q):
+        wiki_lang = "ja"
+    elif re.search(r"[\uac00-\ud7af]", q):
+        wiki_lang = "ko"
+    elif re.search(r"[\u4e00-\u9fff]", q):
+        wiki_lang = "zh"
+    elif re.search(r"[\u0400-\u04ff]", q):
+        wiki_lang = "ru"
+    elif re.search(r"[\u0600-\u06ff]", q):
+        wiki_lang = "ar"
+    else:
+        wiki_lang = "en"
+
+    sources: List[str] = ["bing_news", "google_news"]
+    is_ai = bool(_OMNI_AI_MODEL_RE.search(q))
+    is_code = bool(_OMNI_CODE_DEV_RE.search(q))
+    is_sci = bool(_OMNI_SCIENCE_RE.search(q))
+
+    if is_ai:
+        sources = ["bing_news", "google_news", "huggingface", "bing_rss"]
+    elif is_sci:
+        sources = ["arxiv", "wikipedia", "bing_rss", "bing_news"]
+    elif is_code:
+        sources = ["github", "bing_rss", "hn_algolia", "google_news"]
+    else:
+        sources = ["bing_rss", "google_news", "bing_news", "wikipedia"]
+    return wiki_lang, sources[:4]
+
+
+class OmniZeroKeySearchProvider(BaseSearchProvider):
+    """ModelBank self-built Zero-API-Key federated 9-source live knowledge engine with RRF fusion.
+
+    Requires ZERO commercial API keys and ZERO MCP configuration: routes every query across up to 4
+    parallel public open knowledge endpoints (Bing Web RSS, Bing News RSS, Localized Google News RSS,
+    DuckDuckGo Lite, Multilingual Wikipedia, arXiv, Hacker News Algolia, GitHub Public API,
+    HuggingFace Hub API), fuses & deduplicates via Reciprocal Rank Fusion (RRF), and tolerates
+    individual source timeouts without stalling fast hits.
+    """
+
+    def __init__(
+        self,
+        timeout_s: float = 4.5,
+        providers: Optional[Dict[str, BaseSearchProvider]] = None,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        sub_t = max(0.05, min(3.4, self.timeout_s * 0.82))
+        self.providers: Dict[str, BaseSearchProvider] = providers or {
+            "bing_rss": BingRSSProvider(timeout_s=sub_t),
+            "bing_news": BingNewsRSSProvider(timeout_s=sub_t),
+            "google_news": GoogleNewsRSSProvider(lang="en", timeout_s=sub_t),
+            "ddg_lite": DuckDuckGoLiteProvider(timeout_s=sub_t),
+            "wikipedia": WikipediaAPIProvider(lang="en", timeout_s=sub_t),
+            "arxiv": ArxivAPIProvider(timeout_s=sub_t),
+            "hn_algolia": HackerNewsAlgoliaProvider(timeout_s=sub_t),
+            "github": GitHubRepoAPIProvider(timeout_s=sub_t),
+            "huggingface": HuggingFaceHubAPIProvider(timeout_s=sub_t),
+        }
+
+    @staticmethod
+    def fuse_rrf(
+        ranked_lists: Sequence[Tuple[str, List[SearchSnippet]]],
+        max_results: int = 5,
+        k: float = 60.0,
+    ) -> List[SearchSnippet]:
+        """Reciprocal Rank Fusion with canonical URL deduplication & multi-source corroboration boost."""
+        scores: Dict[str, float] = {}
+        best_snip: Dict[str, SearchSnippet] = {}
+        source_sets: Dict[str, set] = {}
+
+        for src_name, snips in ranked_lists:
+            for rank, s in enumerate(snips, 1):
+                key = _canonicalize_url(s.url) or f"title:{(s.title or '').strip().lower()[:80]}"
+                if not key:
+                    continue
+                scores[key] = scores.get(key, 0.0) + (1.0 / (k + float(rank)))
+                source_sets.setdefault(key, set()).add(src_name)
+                prev = best_snip.get(key)
+                if prev is None or len(s.content or "") > len(prev.content or ""):
+                    best_snip[key] = s
+
+        # Boost URLs corroborated by >=2 independent sources
+        for key, srcs in source_sets.items():
+            if len(srcs) >= 2:
+                scores[key] += 0.015 * float(len(srcs) - 1)
+
+        ordered = sorted(best_snip.keys(), key=lambda u: scores.get(u, 0.0), reverse=True)
+        return [best_snip[u] for u in ordered[:max_results]]
+
+    async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
+        wiki_lang, selected = classify_omni_query(query)
+        active_names = [n for n in selected if n in self.providers]
+        if not active_names:
+            active_names = list(self.providers.keys())[:3]
+        per_src_cap = max(2, min(4, max_results))
+        sub_timeout = max(0.05, min(3.4, self.timeout_s * 0.85))
+
+        ascii_q = _extract_ascii_entity_query(query)
+
+        async def _call_one(name: str) -> Tuple[str, List[SearchSnippet]]:
+            prov = self.providers[name]
+            sub_q = ascii_q if (name in ("huggingface", "github", "arxiv", "hn_algolia") and ascii_q) else query
+            if name == "wikipedia" and isinstance(prov, WikipediaAPIProvider):
+                coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
+            elif name == "google_news" and isinstance(prov, GoogleNewsRSSProvider):
+                coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
+            else:
+                coro = prov.search(sub_q, max_results=per_src_cap)
+            res = await asyncio.wait_for(coro, timeout=sub_timeout)
+            return name, list(res or [])
+
+        raw_outcomes = await asyncio.gather(
+            *(_call_one(n) for n in active_names), return_exceptions=True
+        )
+        ok_lists: List[Tuple[str, List[SearchSnippet]]] = []
+        errors: List[str] = []
+        for name, outcome in zip(active_names, raw_outcomes):
+            if isinstance(outcome, BaseException):
+                errors.append(f"{name}:{type(outcome).__name__}")
+            else:
+                ok_lists.append(outcome)
+
+        if not ok_lists:
+            raise RuntimeError(f"All omni zero-key providers failed ({', '.join(errors)})")
+        return self.fuse_rrf(ok_lists, max_results=max_results)
+
+
 # ----------------------------------------------------------------------
 # Crash-Proof Web Gateway (Bulkhead + Circuit Breaker + Multi-Tier Fallback)
 # ----------------------------------------------------------------------
@@ -692,7 +1284,7 @@ class CrashProofWebGateway:
                 allow_private=config.allow_private_backends,
             )
         else:
-            self.provider = DuckDuckGoLiteProvider(timeout_s=config.web_timeout_s)
+            self.provider = OmniZeroKeySearchProvider(timeout_s=config.web_timeout_s)
         self.redactor = redactor or PIISecretRedactor()
         self.sanitizer = sanitizer or AntiPoisonSanitizer()
 
