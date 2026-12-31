@@ -165,7 +165,7 @@ def run_doctor(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modelbank",
-        description="ModelBank Engine v1.1.0 — Zero-Dependency, Pluggable Skill Cartridges & Universal Low-VRAM Self-Evolving Serving Engine",
+        description="ModelBank Engine v2.0.0 — Zero-Dependency Studio 2.0, Multi-Protocol External API, Cloud TPU & Universal Low-VRAM Serving Engine",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -275,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--tier",
         default="auto",
-        help="Hardware tier (auto | moe_4gb_turbo | moe_8gb_hybrid | moe_12gb_hybrid | strata_compact_v3 | gguf_ud_q4_k_xl | unified_studio_q6k | vllm_server_flagship)",
+        help="Hardware tier (auto | moe_4gb_turbo | moe_8gb_hybrid | moe_12gb_hybrid | strata_compact_v3 | gguf_ud_q4_k_xl | unified_studio_q6k | vllm_server_flagship | tpu_v6e_single | tpu_pod_vllm)",
     )
     p_run.add_argument("--model-path", default="", help="Optional local .gguf/.strata model file path")
     p_run.add_argument("--mmproj-path", default="", help="Optional local mmproj-BF16.gguf vision projector path")

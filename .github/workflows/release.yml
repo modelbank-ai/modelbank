@@ -94,6 +94,7 @@ jobs:
             --icon assets/icons/ModelBank.icns \
             --osx-bundle-identifier ai.modelbank.studio \
             --add-data "assets/modelbank_theme.css:assets" \
+            --add-data "assets/icons/modelbank_app_icon.png:assets/icons" \
             scripts/desktop_entry.py
 
           # Smoke test bundled binary CLI mode
@@ -165,6 +166,7 @@ jobs:
             --name ModelBank-Studio `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
+            --add-data "assets/icons/modelbank_app_icon.png;assets/icons" `
             scripts/desktop_entry.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -178,6 +180,7 @@ jobs:
             --name modelbank `
             --icon assets/icons/ModelBank.ico `
             --add-data "assets/modelbank_theme.css;assets" `
+            --add-data "assets/icons/modelbank_app_icon.png;assets/icons" `
             scripts/cli_entry.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -244,6 +247,7 @@ jobs:
             --collect-submodules modelbank \
             --name modelbank \
             --add-data "assets/modelbank_theme.css:assets" \
+            --add-data "assets/icons/modelbank_app_icon.png:assets/icons" \
             scripts/cli_entry.py
 
           ./dist/modelbank version

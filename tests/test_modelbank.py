@@ -1,4 +1,4 @@
-"""Comprehensive 69-test live end-to-end verification, Pluggable Skill Cartridges, universal hardware, security & chaos suite for ModelBank v1.1.0."""
+"""Comprehensive 71-test live end-to-end verification, Studio 2.0, Multi-Protocol External API, Cloud TPU, Pluggable Skill Cartridges, universal hardware, security & chaos suite for ModelBank v2.0.0."""
 
 from __future__ import annotations
 
@@ -3497,10 +3497,10 @@ class TestModelBankEngine(unittest.TestCase):
             loaded = load_theme_css()
         self.assertEqual(loaded, sentinel)
 
-        # Normal repo lookup still loads the real stylesheet with v1.1.0 header
+        # Normal repo lookup still loads the real stylesheet with v2.0.0 header
         repo_css = load_theme_css()
         self.assertIn("ModelBank Studio Design Token", repo_css)
-        self.assertIn("v1.1.0", repo_css)
+        self.assertIn("v2.0.0", repo_css)
 
         # CLI parser includes `desktop` subcommand
         parsed = build_parser().parse_args(["desktop", "--port", "8099", "--no-browser"])
@@ -4747,11 +4747,11 @@ class TestModelBankEngine(unittest.TestCase):
         self.assertEqual(_extract_web_search_call({"content": fenced_think}), ("after code fence", None))
 
     def test_51_ui_footprints_abort_controller_live_models_and_version_pin(self) -> None:
-        """Studio UI has accurate MB1-Ultra disk footprints, AbortController stop button, /v1/models live picker, 8 MB image cap, and version stays pinned at 1.1.0."""
+        """Studio UI has accurate MB1-Ultra disk footprints, AbortController stop button, /v1/models live picker, 8 MB image cap, and version matches 2.0.0."""
         from modelbank.server import __version__ as srv_ver
         from modelbank.ui import render_control_plane_html
 
-        self.assertEqual(srv_ver, "1.1.0")
+        self.assertEqual(srv_ver, "2.0.0")
         html_doc = render_control_plane_html(version=srv_ver)
         for token in (
             "15.3–28.1 GB",
@@ -4762,7 +4762,7 @@ class TestModelBankEngine(unittest.TestCase):
             "AbortController",
             "is-stopping",
             "discovered-models-list",
-            'fetch("/v1/models")',
+            'fetch("/v1/models"',
             "MAX_IMAGE_BYTES = 8 * 1024 * 1024",
             "8 MB",
             "parsed.error",
@@ -5589,10 +5589,12 @@ class TestModelBankEngine(unittest.TestCase):
         # 1) UI HTML regression checks (version token, language re-render, runtime status polling, fallback copy)
         html_out = render_control_plane_html(version="9.9.9")
         self.assertIn("v9.9.9", html_out)
-        self.assertNotIn('<span class="brand-ver">v1.1.0</span>', html_out)
+        self.assertNotIn('<span class="brand-ver">v2.0.0</span>', html_out)
         self.assertIn("renderHardwarePanel(state.hardwarePlan, state.lastRuntime)", html_out)
         self.assertIn('"/v1/modelbank/runtime/status"', html_out)
-        self.assertIn('getElementById("nav-advanced-details")', html_out)
+        self.assertIn('id="inspector-drawer"', html_out)
+        self.assertIn('id="settings-modal"', html_out)
+        self.assertIn('id="cmdk-modal"', html_out)
         self.assertIn("copyText(tier.command_str", html_out)
 
         # 2) End-to-end backend_pool registration & cleanup on /v1/modelbank/runtime/start & /stop
@@ -6282,7 +6284,7 @@ class TestModelBankEngine(unittest.TestCase):
             rc5 = cli_main(["skills", "--data-dir", ddir, "remove", "rust-pro"])
         self.assertEqual(rc5, 0)
 
-        html_doc = render_control_plane_html(version="1.1.0")
+        html_doc = render_control_plane_html(version="2.0.0")
         self.assertIn("skills-cartridges-grid", html_doc)
         self.assertIn("sk-lora-id-input", html_doc)
         self.assertIn("/v1/modelbank/skills/toggle", html_doc)
@@ -6292,7 +6294,7 @@ class TestModelBankEngine(unittest.TestCase):
         self.assertIn("skills_name_placeholder", html_doc)
 
     def test_69_dual_audit_skill_hub_security_and_isolation_regressions(self) -> None:
-        """Dual-audit (Helium XHigh + Carbon High) regressions: effort mismatch bypass, forged override/lora stripping, heterogeneous pool wire isolation, Critic base-model isolation, disabled-skill guard, manifest confinement, NaN/Inf/builtin spoofing, deleted builtins persistence."""
+        """Dual-audit regressions: effort mismatch bypass, forged override/lora stripping, heterogeneous pool wire isolation, Critic base-model isolation, disabled-skill guard, manifest confinement, NaN/Inf/builtin spoofing, deleted builtins persistence."""
         import copy as _copy
         from modelbank.skills import SkillCartridgeHub
 
@@ -6520,6 +6522,501 @@ class TestModelBankEngine(unittest.TestCase):
                 s_llama.close()
                 await s_vllm.wait_closed()
                 await s_llama.wait_closed()
+
+        asyncio.run(_run())
+
+    def test_70_google_cloud_tpu_v6e_detection_and_studio_v2(self) -> None:
+        """v2.0: Cloud TPU v6e-1 / v5e-1 / v5p-8 / v6e-4 / mixed-GPU detection, env & path guards, Studio 2.0 JS syntax + new endpoints."""
+        import os as _os
+        import re as _re
+        import shutil as _shutil
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+        from unittest import mock
+        from modelbank.hardware import (
+            GPUDevice,
+            _parse_tpu_info_output,
+            _probe_google_tpus,
+            build_hardware_plan,
+            detect_hardware,
+        )
+        from modelbank.runtime_manager import _ALLOWED_ENV_KEYS, ManagedRuntimeManager
+        from modelbank.ui import render_control_plane_html
+
+        sample_tpu_info = """
+Libtpu version: 0.0.50
+Accelerator type: v6e
+
+| Chip        | Type         | Devices | PID  |
+|-------------|--------------|---------|------|
+| /dev/vfio/0 | TPU v6e chip | 1       | 1320 |
+
+| Chip | HBM Usage (GiB)      | Duty cycle |
+|------|----------------------|------------|
+| 0    | 0.02 GiB / 31.24 GiB | 0.00%      |
+"""
+        devs = _parse_tpu_info_output(sample_tpu_info)
+        self.assertEqual(len(devs), 1)
+        self.assertEqual(devs[0].vendor, "tpu")
+        self.assertEqual(devs[0].backend_api, "tpu")
+        self.assertAlmostEqual(devs[0].vram_gb, 31.24, places=2)
+        self.assertEqual(devs[0].compute_cap, "v6e")
+
+        # v6e-1 single chip uses W4A16 TPU tier (<=20 GB), NEVER 60.2 GB FP8!
+        prof_single = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD EPYC 9B14", 44, 44),
+            override_ram=(172.0, 168.0),
+            override_gpus=devs,
+            override_runtimes={"vllm": "/content/tpu-vllm-env/bin/vllm"},
+        )
+        self.assertTrue(prof_single.is_tpu)
+        self.assertEqual(prof_single.tpu_chips, 1)
+        plan_single = build_hardware_plan(prof_single)
+        self.assertEqual(plan_single.hardware_class, "tpu_single")
+        self.assertEqual(plan_single.recommended_tier.tier_id, "tpu_v6e_single")
+        self.assertLessEqual(plan_single.recommended_tier.disk_gb, 24.0)
+        self.assertNotIn("ModelBank-MB1-Ultra-FP8", " ".join(plan_single.recommended_tier.command_argv))
+        self.assertEqual(plan_single.recommended_tier.env_vars.get("PJRT_DEVICE"), "TPU")
+        self.assertNotIn("/tmp/", plan_single.recommended_tier.env_vars.get("JAX_COMPILATION_CACHE_DIR", ""))
+
+        # v5e-1 (16 GiB HBM) and v5e-4 (4x16=64 GiB total, 16 GiB/chip) must NOT recommend single-chip 20 GB TPU tier!
+        for n_v5e in (1, 4):
+            v5e_devs = [
+                GPUDevice(name=f"Google Cloud TPU v5e Lite (chip {i})", vendor="tpu", vram_gb=16.0, backend_api="tpu", compute_cap="v5e")
+                for i in range(n_v5e)
+            ]
+            prof_v5e = detect_hardware(
+                override_os="Linux",
+                override_arch="x86_64",
+                override_cpu=("Intel Xeon", 24, 48),
+                override_ram=(96.0, 88.0),
+                override_gpus=v5e_devs,
+                override_runtimes={},
+            )
+            plan_v5e = build_hardware_plan(prof_v5e)
+            self.assertEqual(plan_v5e.recommended_tier.tier_id, "strata_compact_v3")
+
+        # v5p-8 counts 2 TensorCores per physical chip -> 4 local chips (380 GiB), NOT 8 (760 GiB)
+        with mock.patch("modelbank.hardware.shutil.which", return_value=None), \
+             mock.patch("modelbank.hardware._has_google_tpu_pci_device", return_value=True), \
+             mock.patch.dict(_os.environ, {"TPU_ACCELERATOR_TYPE": "v5p-8"}, clear=False):
+            v5p_devs = _probe_google_tpus("Linux")
+            self.assertEqual(len(v5p_devs), 4)
+            self.assertAlmostEqual(sum(d.vram_gb for d in v5p_devs), 380.0, places=1)
+
+        # Stale TPU env vars without PCI hardware must NOT false-trigger
+        with mock.patch("modelbank.hardware.shutil.which", return_value=None), \
+             mock.patch("modelbank.hardware._has_google_tpu_pci_device", return_value=False), \
+             mock.patch.dict(_os.environ, {"TPU_ACCELERATOR_TYPE": "v6e-1", "PJRT_DEVICE": "TPU"}, clear=False):
+            self.assertEqual(_probe_google_tpus("Linux"), [])
+
+        # Mixed GPU (24 GB RTX) + TPU (16 GB v5e-1) must classify by primary_vendor (NVIDIA), not TPU!
+        prof_mixed = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD EPYC", 16, 32),
+            override_ram=(64.0, 50.0),
+            override_gpus=[
+                GPUDevice(name="NVIDIA RTX 4090", vendor="nvidia", vram_gb=24.0, backend_api="cuda", compute_cap="8.9"),
+                GPUDevice(name="Google Cloud TPU v5e", vendor="tpu", vram_gb=16.0, backend_api="tpu", compute_cap="v5e"),
+            ],
+            override_runtimes={},
+        )
+        plan_mixed = build_hardware_plan(prof_mixed)
+        self.assertEqual(plan_mixed.hardware_class, "vram_16_24gb")
+
+        # 4-chip TPU v6e-4 Pod (125 GiB) -> FP8 (60.2 GB) safely, NOT 113.7 GB BF16!
+        pod_devs = [
+            GPUDevice(name=f"Google Cloud TPU v6e Trillium (chip {i})", vendor="tpu", vram_gb=31.25, backend_api="tpu", compute_cap="v6e")
+            for i in range(4)
+        ]
+        prof_pod = detect_hardware(
+            override_os="Linux",
+            override_arch="x86_64",
+            override_cpu=("AMD EPYC 9B14", 64, 64),
+            override_ram=(512.0, 480.0),
+            override_gpus=pod_devs,
+            override_runtimes={"vllm": "/usr/local/bin/vllm"},
+        )
+        plan_pod = build_hardware_plan(prof_pod)
+        self.assertEqual(plan_pod.hardware_class, "tpu_pod")
+        self.assertEqual(plan_pod.recommended_tier.tier_id, "tpu_pod_vllm")
+        self.assertIn("ModelBank-MB1-Ultra-FP8", " ".join(plan_pod.recommended_tier.command_argv))
+        self.assertIn("--enable-expert-parallel", plan_pod.recommended_tier.command_argv)
+        self.assertIn("--tensor-parallel-size", plan_pod.recommended_tier.command_argv)
+
+        # Runtime manager security: XLA_FLAGS/LIBTPU_INIT_ARGS excluded from allowlist; vllm rejects .gguf
+        for key in ("PJRT_DEVICE", "TPU_VISIBLE_CHIPS", "JAX_COMPILATION_CACHE_DIR", "VLLM_USE_V1"):
+            self.assertIn(key, _ALLOWED_ENV_KEYS)
+        self.assertNotIn("XLA_FLAGS", _ALLOWED_ENV_KEYS)
+        self.assertNotIn("LIBTPU_INIT_ARGS", _ALLOWED_ENV_KEYS)
+
+        # Studio 2.0 HTML & real JS syntax validation via node --check (when available)
+        html_doc = render_control_plane_html(version="2.0.0")
+        for token in (
+            'id="composer-pill"',
+            'id="cap-popover"',
+            'id="model-popover"',
+            'id="ctx-meter"',
+            'id="preview-drawer"',
+            'sandbox="allow-scripts"',
+            'id="cmdk-modal"',
+            "modelbank_options",
+            '"/v1/modelbank/backends"',
+        ):
+            self.assertIn(token, html_doc)
+        m_js = _re.search(r"<script>([\s\S]*)</script>", html_doc)
+        self.assertIsNotNone(m_js)
+        if _shutil.which("node"):
+            with _tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                tf.write(m_js.group(1))
+                js_path = tf.name
+            try:
+                chk = _subprocess.run(["node", "--check", js_path], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, f"Studio JS syntax error: {chk.stderr}")
+            finally:
+                _os.unlink(js_path)
+
+        # New Studio 2.0 backend endpoints: GET/DELETE /v1/modelbank/kb, POST /v1/modelbank/mode, POST /v1/modelbank/capsule/export
+        async def _check_new_routes() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "studio2_routes"),
+                notification_mode="silent_audited",
+                admin_api_key="adm-sec-20",
+                auto_detect_network=False,
+            )
+            srv = ModelBankServer(cfg)
+            h, p = await srv.start()
+            try:
+                hdr = {"X-ModelBank-Admin-Key": "adm-sec-20"}
+                # Unauthenticated GET /kb & POST /mode -> 401
+                st_u, _, _ = await http_request_json(h, p, "GET", "/v1/modelbank/kb")
+                self.assertEqual(st_u, 401)
+                st_m0, _, _ = await http_request_json(h, p, "POST", "/v1/modelbank/mode", {"mode": "offline_only"})
+                self.assertEqual(st_m0, 401)
+                # Ingest -> list -> search -> delete KB note
+                st_in, _, d_in = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/kb",
+                    {"title": "TPU Note", "content": "Enable THP on Cloud TPU v6e."},
+                    headers=hdr,
+                )
+                self.assertEqual(st_in, 200)
+                exp_id = d_in["ingested_ids"][0]
+                st_ls, _, d_ls = await http_request_json(h, p, "GET", "/v1/modelbank/kb", headers=hdr)
+                self.assertEqual(st_ls, 200)
+                self.assertEqual(d_ls["count"], 1)
+                st_q, _, d_q = await http_request_json(h, p, "GET", "/v1/modelbank/kb?q=THP", headers=hdr)
+                self.assertEqual(st_q, 200)
+                self.assertGreaterEqual(d_q["count"], 1)
+                # Unauthenticated /v1/modelbank/status redacts db_path, backend URLs, and audit logs
+                st_st, _, d_st = await http_request_json(h, p, "GET", "/v1/modelbank/status")
+                self.assertEqual(st_st, 200)
+                self.assertNotIn("db_path", d_st.get("storage", {}))
+                self.assertEqual(d_st.get("recent_audit"), [])
+                # Mode switch + Capsule export
+                st_m1, _, d_m1 = await http_request_json(h, p, "POST", "/v1/modelbank/mode", {"mode": "offline_only"}, headers=hdr)
+                self.assertEqual(st_m1, 200)
+                self.assertEqual(d_m1["notification_mode"], "offline_only")
+                st_cp, _, d_cp = await http_request_json(h, p, "POST", "/v1/modelbank/capsule/export", {}, headers=hdr)
+                self.assertEqual(st_cp, 200)
+                cap_file = self.tmp_path / "studio2_routes" / "capsules" / d_cp["capsule_filename"]
+                self.assertTrue(cap_file.is_file())
+                # Delete KB note -> count returns to 0 and FTS5 search returns 0
+                st_del, _, _ = await http_request_json(h, p, "DELETE", f"/v1/modelbank/kb/{exp_id}", headers=hdr)
+                self.assertEqual(st_del, 200)
+                st_ls2, _, d_ls2 = await http_request_json(h, p, "GET", "/v1/modelbank/kb", headers=hdr)
+                self.assertEqual(st_ls2, 200)
+                self.assertEqual(d_ls2["count"], 0)
+                st_q2, _, d_q2 = await http_request_json(h, p, "GET", "/v1/modelbank/kb?q=THP", headers=hdr)
+                self.assertEqual(st_q2, 200)
+                self.assertEqual(d_q2["count"], 0)
+            finally:
+                await srv.stop()
+
+        asyncio.run(_check_new_routes())
+
+    def test_71_external_api_gateway_multiprotocol_and_security(self) -> None:
+        """Strata-grade External API Gateway: Anthropic /v1/messages, OpenAI /v1/responses (sync + SSE), hot secondary listener, API key auth, admin route isolation, and official brand icon."""
+        from unittest import mock
+        from modelbank.api_gateway import (
+            anthropic_to_openai_request,
+            choose_default_api_port,
+            openai_to_anthropic_response,
+            openai_to_responses_response,
+            responses_to_openai_request,
+        )
+        from modelbank.ui import render_control_plane_html
+
+        # 1) Official double-M + emerald-dot brand logo & API Server UI present, zero native <select>
+        html_doc = render_control_plane_html(version="2.0.0")
+        self.assertIn('/assets/icons/modelbank_app_icon.png', html_doc)
+        self.assertIn('cx="85" cy="85" r="5.6" fill="#16C964"', html_doc)
+        self.assertIn('id="view-api"', html_doc)
+        self.assertIn('id="api-scope-seg"', html_doc)
+        self.assertIn('id="api-client-seg"', html_doc)
+        self.assertNotIn("<select ", html_doc.lower())
+
+        # 2) Translator unit parity: Anthropic tool_use/tool_result/thinking & OpenAI Responses function_call
+        anth_req = anthropic_to_openai_request(
+            {
+                "model": "ModelBank/ModelBank-MB1-Ultra",
+                "system": [{"type": "text", "text": "Be precise."}],
+                "thinking": {"type": "enabled", "budget_tokens": 20000},
+                "tools": [{"name": "run_sql", "description": "Run query", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Query users"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "run_sql", "input": {"q": "SELECT 1"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "1"}]},
+                ],
+            },
+            default_model="ModelBank/ModelBank-MB1-Ultra",
+        )
+        self.assertEqual(anth_req["messages"][0]["role"], "system")
+        self.assertEqual(anth_req["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+        self.assertEqual(anth_req["tools"][0]["function"]["name"], "run_sql")
+        self.assertEqual(anth_req["messages"][3]["role"], "tool")
+
+        oai_mock = {
+            "id": "chatcmpl-t71",
+            "model": "ModelBank/ModelBank-MB1-Ultra",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "Checking result.",
+                    "content": "Result is 1.",
+                    "tool_calls": [{"id": "call_9", "type": "function", "function": {"name": "run_sql", "arguments": '{"q":"SELECT 2"}'}}],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
+        }
+        anth_out = openai_to_anthropic_response(oai_mock, "ModelBank/ModelBank-MB1-Ultra")
+        self.assertEqual(anth_out["stop_reason"], "tool_use")
+        self.assertEqual([b["type"] for b in anth_out["content"]], ["thinking", "text", "tool_use"])
+
+        resp_req = responses_to_openai_request(
+            {
+                "model": "ModelBank/ModelBank-MB1-Ultra",
+                "instructions": "Code cleanly.",
+                "reasoning": {"effort": "high"},
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello Codex"}]}],
+            },
+            default_model="ModelBank/ModelBank-MB1-Ultra",
+        )
+        self.assertEqual(resp_req["messages"][0]["role"], "system")
+        self.assertEqual(resp_req["reasoning_effort"], "high")
+        resp_out = openai_to_responses_response(oai_mock, "ModelBank/ModelBank-MB1-Ultra")
+        self.assertEqual(resp_out["object"], "response")
+        self.assertEqual(resp_out["output_text"], "Result is 1.")
+        self.assertEqual(resp_out["usage"]["total_tokens"], 19)
+
+        # Audit hardening: multi-tool Responses adjacency + dict output JSON + choices:[None] safety + Anthropic tool_choice none
+        multi_resp = responses_to_openai_request(
+            {
+                "model": "m",
+                "tool_choice": "required",
+                "input": [
+                    {"role": "user", "content": "Run two tools"},
+                    {"type": "function_call", "call_id": "c1", "name": "f1", "arguments": '{"a":1}'},
+                    {"type": "function_call", "call_id": "c2", "name": "f2", "arguments": {"b": 2}},
+                    {"type": "function_call_output", "call_id": "c1", "output": {"ok": True}},
+                    {"type": "function_call_output", "call_id": "c2", "output": [1, 2]},
+                ],
+            },
+            default_model="m",
+        )
+        self.assertEqual(multi_resp["tool_choice"], "required")
+        self.assertEqual(len(multi_resp["messages"]), 4)
+        self.assertEqual(len(multi_resp["messages"][1]["tool_calls"]), 2)
+        self.assertEqual(multi_resp["messages"][2]["content"], '{"ok": true}')
+        self.assertEqual(multi_resp["messages"][3]["content"], "[1, 2]")
+        self.assertEqual(
+            anthropic_to_openai_request(
+                {"model": "m", "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "hi"}]},
+                default_model="m",
+            )["tool_choice"],
+            "none",
+        )
+        self.assertEqual(openai_to_anthropic_response({"choices": [None]}, "m")["type"], "message")
+        self.assertEqual(openai_to_responses_response({"choices": [None]}, "m")["object"], "response")
+
+        # 3) Live asyncio integration: official icon, /v1/messages, /v1/responses (sync+SSE), hot dedicated listener, key auth & strict isolation
+        async def _fake_backend(payload: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "id": "chatcmpl-live71",
+                "object": "chat.completion",
+                "model": payload.get("model") or "ModelBank/ModelBank-MB1-Ultra",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "step1",
+                        "content": "pong from mb1",
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+        async def _raw_http(h: str, p: int, req_bytes: bytes) -> Tuple[int, str, bytes]:
+            r, w = await asyncio.open_connection(h, p)
+            try:
+                w.write(req_bytes)
+                await w.drain()
+                raw = await asyncio.wait_for(r.read(), timeout=5.0)
+            finally:
+                w.close()
+                try:
+                    await w.wait_closed()
+                except Exception:
+                    pass
+            head, _, body = raw.partition(b"\r\n\r\n")
+            head_str = head.decode("latin-1", errors="replace")
+            st = int(head_str.splitlines()[0].split(" ")[1])
+            return st, head_str, body
+
+        async def _run() -> None:
+            cfg = ModelBankConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=str(self.tmp_path / "ext_api_gw"),
+                notification_mode="silent_audited",
+                admin_api_key="adm-gw-71",
+                auto_detect_network=False,
+                collaboration_mode="off",
+            )
+            srv = ModelBankServer(cfg, backend_caller=_fake_backend)
+            h, p = await srv.start()
+            try:
+                adm = {"X-ModelBank-Admin-Key": "adm-gw-71"}
+
+                # Official icon PNG served cleanly
+                st_ico, hdr_ico, b_ico = await _raw_http(
+                    h, p, b"GET /assets/icons/modelbank_app_icon.png HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                self.assertEqual(st_ico, 200)
+                self.assertIn("image/png", hdr_ico.lower())
+                self.assertTrue(b_ico.startswith(b"\x89PNG"))
+
+                # Unauthenticated /v1/modelbank/api/status redacts api_key; authenticated exposes config
+                st_s0, _, d_s0 = await http_request_json(h, p, "GET", "/v1/modelbank/api/status")
+                self.assertEqual(st_s0, 200)
+                self.assertEqual(d_s0["api"]["api_key"], "")
+
+                # Test /v1/messages & /v1/responses sync on main port
+                st_m, _, d_m = await http_request_json(
+                    h, p, "POST", "/v1/messages",
+                    {"model": "ModelBank/ModelBank-MB1-Ultra", "max_tokens": 64, "messages": [{"role": "user", "content": "ping"}]},
+                )
+                self.assertEqual(st_m, 200)
+                self.assertEqual(d_m["type"], "message")
+                self.assertTrue(any(b.get("text") == "pong from mb1" for b in d_m["content"]))
+
+                st_r, _, d_r = await http_request_json(
+                    h, p, "POST", "/v1/responses",
+                    {"model": "ModelBank/ModelBank-MB1-Ultra", "input": "ping"},
+                )
+                self.assertEqual(st_r, 200)
+                self.assertEqual(d_r["object"], "response")
+                self.assertEqual(d_r["output_text"], "pong from mb1")
+
+                # Hot-enable dedicated external listener on a free port with LAN scope -> auto-creates & enforces API key!
+                ext_port = choose_default_api_port(18080, exclude_port=p)
+                st_c, _, d_c = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/api/config",
+                    {"enabled": True, "access_scope": "lan", "api_port": ext_port},
+                    headers=adm,
+                )
+                self.assertEqual(st_c, 200, f"api/config failed: {d_c}")
+                self.assertTrue(d_c["key_auto_created"])
+                self.assertTrue(d_c["api"]["dedicated_listener"]["listening"])
+                self.assertEqual(d_c["api"]["dedicated_listener"]["port"], ext_port)
+                api_key = d_c["api"]["api_key"]
+                self.assertTrue(api_key.startswith("sk-mb-"))
+
+                # Secondary external listener STRICTLY isolates admin/UI routes (404 on GET and OPTIONS!)
+                for forbidden in ("/", "/ui", "/v1/modelbank/status", "/v1/modelbank/api/config"):
+                    st_f, _, _ = await http_request_json("127.0.0.1", ext_port, "GET", forbidden)
+                    self.assertEqual(st_f, 404, f"External listener must hide {forbidden}")
+                st_opt, _, _ = await http_request_json("127.0.0.1", ext_port, "OPTIONS", "/v1/modelbank/status")
+                self.assertEqual(st_opt, 404)
+
+                # Non-ASCII Bearer key must return 401 (never 502 TypeError from hmac.compare_digest)
+                st_na, _, _ = await _raw_http(
+                    "127.0.0.1", ext_port,
+                    b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer caf\xe9\r\nConnection: close\r\n\r\n",
+                )
+                self.assertEqual(st_na, 401)
+
+                # Float api_port rejected with 400; Tailscale fails closed (400) when no Tailscale IPv4 is present
+                st_fl, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/api/config",
+                    {"api_port": 8081.9},
+                    headers=adm,
+                )
+                self.assertEqual(st_fl, 400)
+                with mock.patch("modelbank.server.detect_tailscale", return_value={"installed": False, "ip": "", "reachable": False}):
+                    st_ts, _, d_ts = await http_request_json(
+                        h, p, "POST", "/v1/modelbank/api/config",
+                        {"enabled": True, "access_scope": "tailscale", "api_port": ext_port + 1},
+                        headers=adm,
+                    )
+                    self.assertEqual(st_ts, 400)
+                    self.assertIn("0.0.0.0", str(d_ts))
+
+                # Secondary external listener rejects unauthenticated /v1/messages (401 Anthropic format) & /v1/responses
+                st_u1, _, d_u1 = await http_request_json(
+                    "127.0.0.1", ext_port, "POST", "/v1/messages",
+                    {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(st_u1, 401)
+                self.assertEqual(d_u1["error"]["type"], "authentication_error")
+
+                # Authenticated SSE streaming works on BOTH /v1/messages (x-api-key) and /v1/responses (Bearer)
+                m_body = json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode()
+                st_ms, _, b_ms = await _raw_http(
+                    "127.0.0.1", ext_port,
+                    f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nx-api-key: {api_key}\r\nContent-Length: {len(m_body)}\r\nConnection: close\r\n\r\n".encode() + m_body,
+                )
+                self.assertEqual(st_ms, 200)
+                self.assertIn(b"event: message_start", b_ms)
+                self.assertIn(b"event: message_stop", b_ms)
+
+                r_body = json.dumps({"model": "m", "stream": True, "input": "hi"}).encode()
+                st_rs, _, b_rs = await _raw_http(
+                    "127.0.0.1", ext_port,
+                    f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer {api_key}\r\nContent-Length: {len(r_body)}\r\nConnection: close\r\n\r\n".encode() + r_body,
+                )
+                self.assertEqual(st_rs, 200)
+                self.assertIn(b"event: response.created", b_rs)
+                self.assertIn(b"event: response.completed", b_rs)
+
+                # Test connectivity endpoint
+                st_t, _, d_t = await http_request_json(h, p, "POST", "/v1/modelbank/api/test", {}, headers=adm)
+                self.assertEqual(st_t, 200)
+                self.assertTrue(d_t["ok"])
+
+                # Pausing external API cleanly stops the secondary listener & returns 503 on /v1/messages
+                st_off, _, d_off = await http_request_json(
+                    h, p, "POST", "/v1/modelbank/api/config",
+                    {"enabled": False},
+                    headers=adm,
+                )
+                self.assertEqual(st_off, 200)
+                self.assertFalse(d_off["api"]["dedicated_listener"]["listening"])
+                st_503, _, _ = await http_request_json(
+                    h, p, "POST", "/v1/messages",
+                    {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    headers={"x-api-key": api_key},
+                )
+                self.assertEqual(st_503, 503)
+            finally:
+                await srv.stop()
 
         asyncio.run(_run())
 

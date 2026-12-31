@@ -57,7 +57,12 @@ _ALLOWED_ENV_KEYS = frozenset({
     "CUDA_VISIBLE_DEVICES",
     "HIP_VISIBLE_DEVICES",
     "ROCR_VISIBLE_DEVICES",
+    "PJRT_DEVICE",
+    "TPU_VISIBLE_CHIPS",
+    "JAX_COMPILATION_CACHE_DIR",
+    "VLLM_USE_V1",
 })
+_SAFE_ENV_VAL_RE = re.compile(r"^[A-Za-z0-9_.,:/=+\- ~]+$")
 
 
 def _is_loopback_port_free(port: int) -> bool:
@@ -269,6 +274,8 @@ class ManagedRuntimeManager:
                 Path(clean_model_path).is_file() and clean_model_path.lower().endswith(".gguf")
             ):
                 raise ValueError(f"model_path must be a .gguf file for llama.cpp tiers: {clean_model_path}")
+            if clean_model_path and bin_name == "vllm" and clean_model_path.lower().endswith((".gguf", ".strata")):
+                raise ValueError(f"vllm tiers require a model directory or repo ID, not a .gguf/.strata file: {clean_model_path}")
             if clean_mmproj_path and bin_name != "llama-server":
                 raise ValueError(
                     f"mmproj_path is only supported on llama.cpp tiers (selected engine: {tier.engine})"
@@ -313,14 +320,21 @@ class ManagedRuntimeManager:
 
             env = dict(os.environ)
             merged_env: Dict[str, str] = {}
-            for k, v in tier.env_vars.items():
-                if k in _ALLOWED_ENV_KEYS and isinstance(v, str) and "\n" not in v and "\x00" not in v:
+
+            def _apply_safe_env(source: Dict[str, str]) -> None:
+                for k, v in source.items():
+                    if k not in _ALLOWED_ENV_KEYS or not isinstance(v, str):
+                        continue
+                    if "\n" in v or "\r" in v or "\x00" in v or not _SAFE_ENV_VAL_RE.fullmatch(v):
+                        continue
+                    if k == "JAX_COMPILATION_CACHE_DIR":
+                        if ".." in Path(v).parts or not os.path.isabs(v):
+                            continue
                     env[k] = v
                     merged_env[k] = v
-            for k, v in (extra_env or {}).items():
-                if k in _ALLOWED_ENV_KEYS and isinstance(v, str) and "\n" not in v and "\x00" not in v:
-                    env[k] = v
-                    merged_env[k] = v
+
+            _apply_safe_env(tier.env_vars)
+            _apply_safe_env(extra_env or {})
 
             popen_kwargs: Dict[str, Any] = {
                 "stdout": subprocess.PIPE,

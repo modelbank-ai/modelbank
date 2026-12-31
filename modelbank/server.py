@@ -15,11 +15,26 @@ import math
 import re
 import socket
 import ssl
+import sys
 import time
 import urllib.parse
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
+from .api_gateway import (
+    VALID_ACCESS_SCOPES,
+    ExternalAPIGateway,
+    anthropic_error_body,
+    anthropic_sse_events_from_response,
+    anthropic_to_openai_request,
+    choose_default_api_port,
+    detect_tailscale,
+    openai_to_anthropic_response,
+    openai_to_responses_response,
+    responses_sse_events_from_response,
+    responses_to_openai_request,
+)
 from .backend_pool import BackendNode, HotPlugBackendPool
 from .collaborator import (
     CollaborationReport,
@@ -30,6 +45,7 @@ from .collaborator import (
 from .config import (
     _BLOCKED_METADATA_HOSTS,
     VALID_COLLABORATION_MODES,
+    VALID_NOTIFICATION_MODES,
     ModelBankConfig,
     _check_ip_allowed,
     format_host_header,
@@ -59,7 +75,7 @@ from .tool_guard import (
 from .ui import load_theme_css, render_control_plane_html
 from .web_guard import BaseSearchProvider, CrashProofWebGateway, WebEvidenceResult
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 MAX_REQ_BYTES = 32 * 1024 * 1024
 MAX_RESP_BYTES = 16 * 1024 * 1024
@@ -75,6 +91,44 @@ _EXPERIENCE_DELIMITER_RE = re.compile(
     re.IGNORECASE,
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_EXTERNAL_API_PUBLIC_PATHS = frozenset(
+    {
+        "/health",
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/images/generations",
+        "/v1/videos/generations",
+    }
+)
+_API_AUTH_PROTECTED_PATHS = frozenset(
+    {
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/images/generations",
+        "/v1/videos/generations",
+    }
+)
+
+
+def _load_app_icon_bytes() -> Optional[bytes]:
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "icons" / "modelbank_app_icon.png")
+    candidates.append(
+        Path(__file__).resolve().parent.parent / "assets" / "icons" / "modelbank_app_icon.png"
+    )
+    for icon_path in candidates:
+        try:
+            if icon_path.is_file():
+                return icon_path.read_bytes()
+        except OSError:
+            continue
+    return None
 _STANDARD_EFFORTS = frozenset({"low", "high"})
 _EFFORT_TO_TIER = {
     "off": "off",
@@ -1130,7 +1184,12 @@ class ModelBankServer:
         )
         self.runtime_manager = ManagedRuntimeManager()
         self.skills_hub = SkillCartridgeHub(config.data_dir)
+        self.api_gateway = ExternalAPIGateway(config.data_dir)
         self._skills_lock: Optional[asyncio.Lock] = None
+        self._api_lifecycle_lock: Optional[asyncio.Lock] = None
+        self._ext_api_server: Optional[asyncio.AbstractServer] = None
+        self._ext_api_host: str = ""
+        self._ext_api_port: int = 0
         self._managed_node_id: Optional[str] = None
         self._managed_watch_task: Optional[asyncio.Task] = None
         self._managed_lifecycle_lock: Optional[asyncio.Lock] = None
@@ -1175,6 +1234,120 @@ class ModelBankServer:
         if self._skills_lock is None:
             self._skills_lock = asyncio.Lock()
         return self._skills_lock
+
+    def _get_api_lifecycle_lock(self) -> asyncio.Lock:
+        if self._api_lifecycle_lock is None:
+            self._api_lifecycle_lock = asyncio.Lock()
+        return self._api_lifecycle_lock
+
+    async def _stop_external_api_listener(self) -> None:
+        if self._ext_api_server is not None:
+            self._ext_api_server.close()
+            try:
+                await asyncio.wait_for(self._ext_api_server.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+            self._ext_api_server = None
+        self._ext_api_host = ""
+        self._ext_api_port = 0
+
+    async def _reconcile_external_api_listener_unlocked(self, start_tunnel: bool = True) -> None:
+        """Start, rebind (bind-before-close), or stop the dedicated external API listener & tunnel. Caller holds _api_lifecycle_lock."""
+        cfg = self.api_gateway.config
+        if not cfg.enabled:
+            await asyncio.to_thread(self.api_gateway.tunnel.stop)
+            await self._stop_external_api_listener()
+            return
+
+        if cfg.access_scope != "cloudflare":
+            await asyncio.to_thread(self.api_gateway.tunnel.stop)
+
+        need_dedicated = False
+        bind_host = "127.0.0.1"
+        target_port = int(cfg.api_port)
+
+        if cfg.access_scope == "lan":
+            need_dedicated = True
+            bind_host = "0.0.0.0"
+            if target_port == 0:
+                target_port = await asyncio.to_thread(choose_default_api_port, 8080, self.bound_port)
+        elif cfg.access_scope == "tailscale":
+            need_dedicated = True
+            ts = await asyncio.to_thread(detect_tailscale)
+            if not ts.get("ip"):
+                raise ValueError(
+                    "Tailscale is not connected or has no IPv4 address; refusing to fall back to 0.0.0.0."
+                )
+            bind_host = str(ts["ip"])
+            if target_port == 0:
+                target_port = await asyncio.to_thread(choose_default_api_port, 8080, self.bound_port)
+        elif cfg.access_scope == "cloudflare":
+            need_dedicated = True
+            bind_host = "127.0.0.1"
+            if target_port == 0:
+                target_port = await asyncio.to_thread(choose_default_api_port, 8080, self.bound_port)
+        elif cfg.access_scope == "local" and target_port >= 1024 and target_port != self.bound_port:
+            need_dedicated = True
+            bind_host = "127.0.0.1"
+
+        if not need_dedicated:
+            await self._stop_external_api_listener()
+            return
+
+        if target_port == self.bound_port:
+            raise ValueError(
+                f"External API port ({target_port}) collides with Studio port ({self.bound_port}); "
+                f"choose another port such as {choose_default_api_port(8080, exclude_port=self.bound_port)}"
+            )
+
+        already_bound = (
+            self._ext_api_server is not None
+            and self._ext_api_host == bind_host
+            and self._ext_api_port == target_port
+        )
+        if not already_bound:
+            same_port_rebind = self._ext_api_server is not None and self._ext_api_port == target_port
+            old_srv = self._ext_api_server
+            if same_port_rebind:
+                await self._stop_external_api_listener()
+                old_srv = None
+
+            async def _ext_handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                await self._handle_connection(r, w, is_external_listener=True)
+
+            try:
+                srv = await asyncio.start_server(
+                    _ext_handler,
+                    host=bind_host,
+                    port=target_port,
+                    backlog=256,
+                    limit=MAX_HEADER_BYTES,
+                )
+            except OSError as exc:
+                raise ValueError(f"Cannot bind external API on {bind_host}:{target_port}: {exc}") from exc
+
+            # Bind succeeded -> now cleanly close any previous listener on a different port
+            if old_srv is not None:
+                old_srv.close()
+                try:
+                    await asyncio.wait_for(old_srv.wait_closed(), timeout=2.0)
+                except Exception:
+                    pass
+
+            sock = srv.sockets[0]
+            addr = sock.getsockname()
+            self._ext_api_server = srv
+            self._ext_api_host = str(addr[0])
+            self._ext_api_port = int(addr[1])
+
+        if cfg.access_scope == "cloudflare" and start_tunnel:
+            if not self.api_gateway.tunnel.running:
+                target_url = f"http://127.0.0.1:{self._ext_api_port}"
+                await asyncio.to_thread(self.api_gateway.tunnel.start, target_url, 12.0)
+
+    async def _reconcile_external_api_listener(self, start_tunnel: bool = True) -> None:
+        async with self._get_api_lifecycle_lock():
+            await self._reconcile_external_api_listener_unlocked(start_tunnel=start_tunnel)
 
     def _active_backend_type(self) -> str:
         fallback_bt = ""
@@ -1226,6 +1399,10 @@ class ModelBankServer:
             for node in list(self.backend_pool._nodes.values()):
                 if node.enabled and not node.draining:
                     self._track_task(asyncio.create_task(self._probe_node_models(node)))
+        try:
+            await self._reconcile_external_api_listener(start_tunnel=False)
+        except Exception:
+            pass
         return self.bound_host, self.bound_port
 
     async def stop(self) -> None:
@@ -1256,6 +1433,11 @@ class ModelBankServer:
             except Exception:
                 pass
             self._server = None
+        await self._stop_external_api_listener()
+        try:
+            await asyncio.to_thread(self.api_gateway.tunnel.stop)
+        except Exception:
+            pass
         if self._managed_watch_task is not None and not self._managed_watch_task.done():
             self._managed_watch_task.cancel()
         self._managed_watch_task = None
@@ -2303,6 +2485,47 @@ class ModelBankServer:
         )
         return 200, hdrs, body
 
+    async def _handle_anthropic_messages(
+        self, req_body: Dict[str, Any]
+    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        """Anthropic `/v1/messages` adapter for Claude Code & Anthropic SDKs."""
+        if not self.api_gateway.config.enabled:
+            return 503, {}, anthropic_error_body(503, "External API is paused in ModelBank Studio")
+        try:
+            oai_req = anthropic_to_openai_request(req_body, default_model=self.config.backend_model)
+        except ValueError as exc:
+            return 400, {}, anthropic_error_body(400, str(exc))
+        st, hdrs, oai_body = await self.handle_chat_completions(oai_req)
+        if st != 200:
+            err_msg = (
+                (oai_body.get("error") or {}).get("message")
+                if isinstance(oai_body, dict) and isinstance(oai_body.get("error"), dict)
+                else f"Upstream HTTP {st}"
+            )
+            return st, hdrs, anthropic_error_body(st, str(err_msg or f"HTTP {st}"))
+        anth_resp = openai_to_anthropic_response(
+            oai_body, requested_model=str(req_body.get("model") or self.config.backend_model)
+        )
+        return 200, hdrs, anth_resp
+
+    async def _handle_openai_responses(
+        self, req_body: Dict[str, Any]
+    ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+        """OpenAI `/v1/responses` adapter for Codex CLI & OpenAI Agents SDK."""
+        if not self.api_gateway.config.enabled:
+            return 503, {}, {"error": {"message": "External API is paused in ModelBank Studio"}}
+        try:
+            oai_req = responses_to_openai_request(req_body, default_model=self.config.backend_model)
+        except ValueError as exc:
+            return 400, {}, {"error": {"message": str(exc)}}
+        st, hdrs, oai_body = await self.handle_chat_completions(oai_req)
+        if st != 200:
+            return st, hdrs, oai_body
+        resp_obj = openai_to_responses_response(
+            oai_body, requested_model=str(req_body.get("model") or self.config.backend_model)
+        )
+        return 200, hdrs, resp_obj
+
     # ------------------------------------------------------------------
     # Evolution, Knowledge, Expert & Hot-Plug Backend Endpoints
     # ------------------------------------------------------------------
@@ -2672,6 +2895,13 @@ class ModelBankServer:
             "collaborator": self.collaborator.get_metrics(),
             "skills": self.skills_hub.get_summary(),
             "bandit_rankings": self.bandit.get_rankings(),
+            "recent_audit": [
+                {
+                    "event_type": str(ev.get("event_type") or ""),
+                    "created_at": ev.get("created_at"),
+                }
+                for ev in self.store.get_audit_logs(limit=8)
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -2692,7 +2922,7 @@ class ModelBankServer:
         return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
     def _cors_headers(self, origin: str, path: str) -> Dict[str, str]:
-        """Never emit wildcard '*' CORS (especially on /v1/modelbank/*); allow only configured or same-origin loopback."""
+        """Never emit wildcard '*' CORS (especially on /v1/modelbank/*); allow configured, loopback, or opted-in public API origins."""
         clean_origin = (origin or "").strip()
         if not clean_origin or has_control_chars(clean_origin):
             return {}
@@ -2707,6 +2937,17 @@ class ModelBankServer:
         matched = False
         if norm_origin in allowed_list:
             matched = True
+        elif (
+            not is_admin_route
+            and path in _EXTERNAL_API_PUBLIC_PATHS
+            and self.api_gateway.config.cors_allow_all
+        ):
+            try:
+                po_ext = urllib.parse.urlparse(norm_origin)
+                if po_ext.scheme in ("http", "https") and po_ext.hostname:
+                    matched = True
+            except Exception:
+                matched = False
         else:
             try:
                 po = urllib.parse.urlparse(norm_origin)
@@ -2722,9 +2963,14 @@ class ModelBankServer:
 
         if not matched:
             return {"Vary": "Origin"} if not is_admin_route else {}
+        allow_hdrs = (
+            "Content-Type, Authorization, X-ModelBank-Admin-Key"
+            if is_admin_route
+            else "Content-Type, Authorization, x-api-key, anthropic-version"
+        )
         return {
             "Access-Control-Allow-Origin": norm_origin,
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ModelBank-Admin-Key",
+            "Access-Control-Allow-Headers": allow_hdrs,
             "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
             "Vary": "Origin",
         }
@@ -3569,8 +3815,37 @@ class ModelBankServer:
             )
         return False
 
+    async def _send_named_sse_events(
+        self,
+        writer: asyncio.StreamWriter,
+        events: List[Tuple[str, Dict[str, Any]]],
+        cors_hdrs: Dict[str, str],
+        keep_alive: bool,
+    ) -> bool:
+        """Write standards-compliant named SSE frames (used by Anthropic /v1/messages & OpenAI /v1/responses)."""
+        hdrs = {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "Connection": "close",
+            "X-Accel-Buffering": "no",
+            "X-ModelBank-Mode": self.config.notification_mode,
+            "X-Content-Type-Options": "nosniff",
+            **cors_hdrs,
+        }
+        head = "HTTP/1.1 200 OK\r\n" + "\r\n".join(f"{k}: {v}" for k, v in hdrs.items()) + "\r\n\r\n"
+        writer.write(head.encode("utf-8"))
+        for ev_name, ev_payload in events:
+            frame = f"event: {ev_name}\ndata: {json.dumps(ev_payload, ensure_ascii=False)}\n\n"
+            writer.write(frame.encode("utf-8"))
+        await writer.drain()
+        _ = keep_alive
+        return False
+
     async def _handle_connection(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        is_external_listener: bool = False,
     ) -> None:
         self._client_writers.add(writer)
         try:
@@ -3736,8 +4011,49 @@ class ModelBankServer:
 
                 cors_hdrs = self._cors_headers(headers.get("origin", ""), path)
 
-                # Static Control Plane UI & Theme CSS routes
-                if method == "GET" and path in ("/", "/ui"):
+                # External API secondary listener STRICTLY exposes only public inference routes (never Studio/admin!)
+                if is_external_listener:
+                    if path not in _EXTERNAL_API_PUBLIC_PATHS:
+                        await self._send_http_response(
+                            writer,
+                            404,
+                            {"error": {"message": f"Not found on external API listener: {method} {path}"}},
+                            extra_headers=cors_hdrs,
+                            keep_alive=keep_alive,
+                        )
+                        if not keep_alive:
+                            break
+                        continue
+
+                # External API key gate for public inference routes (OpenAI / Responses / Anthropic)
+                if method != "OPTIONS" and path in _API_AUTH_PROTECTED_PATHS:
+                    gw_cfg = self.api_gateway.config
+                    if gw_cfg.require_api_key and not self.api_gateway.check_api_key(headers):
+                        # Allow verified admin callers on main port only
+                        bypass_admin = (
+                            not is_external_listener
+                            and bool(self.config.admin_api_key)
+                            and self._check_admin_auth(headers)
+                        )
+                        if not bypass_admin:
+                            err_body = (
+                                anthropic_error_body(401, "Invalid or missing API key (pass Authorization: Bearer <key> or x-api-key)")
+                                if path == "/v1/messages"
+                                else {"error": {"message": "Unauthorized: invalid or missing ModelBank API key"}}
+                            )
+                            await self._send_http_response(
+                                writer,
+                                401,
+                                err_body,
+                                extra_headers={"WWW-Authenticate": "Bearer", **cors_hdrs},
+                                keep_alive=keep_alive,
+                            )
+                            if not keep_alive:
+                                break
+                            continue
+
+                # Static Control Plane UI, Official App Icon & Theme CSS routes (main port only)
+                if not is_external_listener and method == "GET" and path in ("/", "/ui"):
                     html_doc = render_control_plane_html(
                         default_model=self.config.backend_model,
                         version=__version__,
@@ -3754,7 +4070,26 @@ class ModelBankServer:
                         break
                     continue
 
-                if method == "GET" and path == "/assets/modelbank_theme.css":
+                if not is_external_listener and method == "GET" and path in ("/assets/icons/modelbank_app_icon.png", "/favicon.ico"):
+                    icon_bytes = _load_app_icon_bytes()
+                    if icon_bytes is not None:
+                        await self._send_raw_http_response(
+                            writer=writer,
+                            status_code=200,
+                            body=icon_bytes,
+                            content_type="image/png",
+                            extra_headers={"Cache-Control": "public, max-age=3600", **cors_hdrs},
+                            keep_alive=keep_alive,
+                        )
+                    else:
+                        await self._send_http_response(
+                            writer, 404, {"error": {"message": "Icon asset not found"}}, extra_headers=cors_hdrs, keep_alive=keep_alive
+                        )
+                    if not keep_alive:
+                        break
+                    continue
+
+                if not is_external_listener and method == "GET" and path == "/assets/modelbank_theme.css":
                     css_bytes = load_theme_css().encode("utf-8")
                     await self._send_raw_http_response(
                         writer=writer,
@@ -3770,7 +4105,7 @@ class ModelBankServer:
 
                 # Anti-CSRF guard for localhost mutating /v1/modelbank/* control-plane endpoints
                 if path.startswith("/v1/modelbank/") and method in ("POST", "DELETE"):
-                    if method == "POST" and raw_body:
+                    if method == "POST":
                         ctype_hdr = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
                         if ctype_hdr != "application/json":
                             await self._send_http_response(
@@ -3785,13 +4120,16 @@ class ModelBankServer:
                             continue
                     req_origin = (headers.get("origin") or "").strip()
                     if req_origin and "Access-Control-Allow-Origin" not in cors_hdrs:
-                        # Always block cross-origin mutating requests when no admin key is set (drive-by localhost CSRF),
-                        # and always block cross-origin requests to /v1/modelbank/{runtime,skills}/* once auth passes (unauth -> 401).
+                        # Block cross-origin mutating requests when no admin key is set (drive-by localhost CSRF),
+                        # and block authenticated cross-origin mutations on local execution/filesystem/policy endpoints.
                         if (not self.config.admin_api_key) or (
                             (
                                 path.startswith("/v1/modelbank/runtime/")
+                                or path.startswith("/v1/modelbank/api/")
                                 or path == "/v1/modelbank/skills"
                                 or path.startswith("/v1/modelbank/skills/")
+                                or path.startswith("/v1/modelbank/capsule/")
+                                or path == "/v1/modelbank/mode"
                             )
                             and self._check_admin_auth(headers)
                         ):
@@ -3825,17 +4163,44 @@ class ModelBankServer:
                     and isinstance(parsed_body, dict)
                     and parsed_body.get("stream")
                 )
+                wants_anthropic_stream = bool(
+                    method == "POST"
+                    and path == "/v1/messages"
+                    and isinstance(parsed_body, dict)
+                    and parsed_body.get("stream")
+                )
+                wants_responses_stream = bool(
+                    method == "POST"
+                    and path == "/v1/responses"
+                    and isinstance(parsed_body, dict)
+                    and parsed_body.get("stream")
+                )
 
                 self._active_requests += 1
+                req_t0 = time.monotonic()
+                call_source = "external" if is_external_listener else "local"
                 try:
                     if parse_error is not None:
                         status_code = 400
                         extra_hdrs = {}
-                        resp_payload = {"error": {"message": parse_error}}
+                        resp_payload = (
+                            anthropic_error_body(400, parse_error)
+                            if path == "/v1/messages"
+                            else {"error": {"message": parse_error}}
+                        )
                     elif wants_stream and parsed_body is not None:
                         try:
                             cont = await self._handle_streaming_chat(
                                 writer, parsed_body, cors_hdrs, keep_alive
+                            )
+                            self.api_gateway.record_call(
+                                protocol="openai_chat",
+                                method=method,
+                                path=path,
+                                model=str(parsed_body.get("model") or self.config.backend_model),
+                                status=200,
+                                latency_ms=(time.monotonic() - req_t0) * 1000.0,
+                                source=call_source,
                             )
                             if not cont:
                                 break
@@ -3844,14 +4209,66 @@ class ModelBankServer:
                             status_code = 400
                             extra_hdrs = {}
                             resp_payload = {"error": {"message": str(exc)}}
+                    elif wants_anthropic_stream and parsed_body is not None:
+                        st_a, ex_a, body_a = await self._handle_anthropic_messages(parsed_body)
+                        self.api_gateway.record_call(
+                            protocol="anthropic_messages",
+                            method=method,
+                            path=path,
+                            model=str(parsed_body.get("model") or self.config.backend_model),
+                            status=st_a,
+                            latency_ms=(time.monotonic() - req_t0) * 1000.0,
+                            source=call_source,
+                        )
+                        if st_a == 200:
+                            evs = anthropic_sse_events_from_response(body_a)
+                            await self._send_named_sse_events(writer, evs, cors_hdrs, keep_alive)
+                            break
+                        status_code, extra_hdrs, resp_payload = st_a, ex_a, body_a
+                    elif wants_responses_stream and parsed_body is not None:
+                        st_r, ex_r, body_r = await self._handle_openai_responses(parsed_body)
+                        self.api_gateway.record_call(
+                            protocol="openai_responses",
+                            method=method,
+                            path=path,
+                            model=str(parsed_body.get("model") or self.config.backend_model),
+                            status=st_r,
+                            latency_ms=(time.monotonic() - req_t0) * 1000.0,
+                            source=call_source,
+                        )
+                        if st_r == 200:
+                            evs = responses_sse_events_from_response(body_r)
+                            await self._send_named_sse_events(writer, evs, cors_hdrs, keep_alive)
+                            break
+                        status_code, extra_hdrs, resp_payload = st_r, ex_r, body_r
                     else:
                         status_code, extra_hdrs, resp_payload = await self._dispatch(
                             method, path, query_params, parsed_body or {}, headers
                         )
+                        if path in _API_AUTH_PROTECTED_PATHS:
+                            proto = {
+                                "/v1/chat/completions": "openai_chat",
+                                "/v1/responses": "openai_responses",
+                                "/v1/messages": "anthropic_messages",
+                                "/v1/models": "models",
+                            }.get(path, "media")
+                            self.api_gateway.record_call(
+                                protocol=proto,
+                                method=method,
+                                path=path,
+                                model=str((parsed_body or {}).get("model") or ""),
+                                status=status_code,
+                                latency_ms=(time.monotonic() - req_t0) * 1000.0,
+                                source=call_source,
+                            )
                 except ValueError as exc:
                     status_code = 400
                     extra_hdrs = {}
-                    resp_payload = {"error": {"message": str(exc)}}
+                    resp_payload = (
+                        anthropic_error_body(400, str(exc))
+                        if path == "/v1/messages"
+                        else {"error": {"message": str(exc)}}
+                    )
                 except Exception as exc:
                     status_code = 502
                     extra_hdrs = {"X-ModelBank-Mode": self.config.notification_mode}
@@ -3860,9 +4277,11 @@ class ModelBankServer:
                         "http_upstream_error",
                         {"path": path, "error_type": type(exc).__name__, "detail": str(exc)[:240]},
                     )
-                    resp_payload = {
-                        "error": {"message": f"Upstream backend error ({type(exc).__name__})"}
-                    }
+                    resp_payload = (
+                        anthropic_error_body(502, f"Upstream backend error ({type(exc).__name__})")
+                        if path == "/v1/messages"
+                        else {"error": {"message": f"Upstream backend error ({type(exc).__name__})"}}
+                    )
                 finally:
                     self._active_requests -= 1
 
@@ -3917,7 +4336,25 @@ class ModelBankServer:
             return await self.handle_list_models()
 
         if method == "GET" and path == "/v1/modelbank/status":
+            is_admin = self._check_admin_auth(hdrs)
             status_payload = await asyncio.to_thread(self.get_status_payload)
+            if self.config.admin_api_key and not is_admin:
+                status_payload = copy.deepcopy(status_payload)
+                stg = status_payload.get("storage")
+                if isinstance(stg, dict):
+                    stg.pop("db_path", None)
+                    stg.pop("active_lora_path", None)
+                bp = status_payload.get("backend_pool")
+                if isinstance(bp, dict) and isinstance(bp.get("nodes"), list):
+                    for nd in bp["nodes"]:
+                        if isinstance(nd, dict):
+                            nd["base_url"] = "[REDACTED]"
+                exps = status_payload.get("omni_experts")
+                if isinstance(exps, list):
+                    for ex in exps:
+                        if isinstance(ex, dict) and ex.get("endpoint_url"):
+                            ex["endpoint_url"] = "[REDACTED]"
+                status_payload["recent_audit"] = []
             return (
                 200,
                 {"X-ModelBank-Mode": self.config.notification_mode},
@@ -4286,6 +4723,159 @@ class ModelBankServer:
         if method == "POST" and path == "/v1/chat/completions":
             return await self.handle_chat_completions(body)
 
+        if method == "POST" and path == "/v1/messages":
+            return await self._handle_anthropic_messages(body)
+
+        if method == "POST" and path == "/v1/responses":
+            return await self._handle_openai_responses(body)
+
+        if method == "GET" and path == "/v1/modelbank/api/status":
+            is_admin = self._check_admin_auth(hdrs)
+            include_key = (not self.config.admin_api_key) or is_admin
+            payload = await asyncio.to_thread(
+                self.api_gateway.build_status,
+                main_host=self.bound_host,
+                main_port=self.bound_port,
+                ext_listening=self._ext_api_server is not None,
+                ext_bind_host=self._ext_api_host,
+                ext_bind_port=self._ext_api_port,
+                include_secret_key=include_key,
+            )
+            return 200, {"X-ModelBank-Mode": self.config.notification_mode}, {"status": "ok", "api": payload}
+
+        if method == "POST" and path == "/v1/modelbank/api/config":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_enabled = body.get("enabled")
+            raw_scope = body.get("access_scope")
+            raw_port = body.get("api_port")
+            raw_req_key = body.get("require_api_key")
+            raw_cors = body.get("cors_allow_all")
+            raw_rotate = body.get("rotate_key", False)
+            if raw_enabled is not None and not isinstance(raw_enabled, bool):
+                return 400, {}, {"error": {"message": "'enabled' must be a boolean"}}
+            if raw_req_key is not None and not isinstance(raw_req_key, bool):
+                return 400, {}, {"error": {"message": "'require_api_key' must be a boolean"}}
+            if raw_cors is not None and not isinstance(raw_cors, bool):
+                return 400, {}, {"error": {"message": "'cors_allow_all' must be a boolean"}}
+            if not isinstance(raw_rotate, bool):
+                return 400, {}, {"error": {"message": "'rotate_key' must be a boolean"}}
+            parsed_port: Optional[int] = None
+            if raw_port is not None and raw_port != "":
+                if isinstance(raw_port, (bool, float)):
+                    return 400, {}, {"error": {"message": "'api_port' must be an integer"}}
+                if isinstance(raw_port, str):
+                    sp = raw_port.strip()
+                    if not (sp.isascii() and sp.isdigit()):
+                        return 400, {}, {"error": {"message": "'api_port' must be an integer"}}
+                    parsed_port = int(sp)
+                elif isinstance(raw_port, int):
+                    parsed_port = raw_port
+                else:
+                    return 400, {}, {"error": {"message": "'api_port' must be an integer"}}
+
+            async with self._get_api_lifecycle_lock():
+                prev_cfg = self.api_gateway.config
+                eff_scope = str(raw_scope).strip().lower() if raw_scope is not None else prev_cfg.access_scope
+                if eff_scope not in VALID_ACCESS_SCOPES:
+                    return 400, {}, {"error": {"message": f"Invalid access_scope={eff_scope!r}"}}
+                if eff_scope != "local" and parsed_port is None and prev_cfg.api_port in (0, self.bound_port):
+                    parsed_port = await asyncio.to_thread(choose_default_api_port, 8080, self.bound_port)
+
+                new_cfg, key_auto_created = await asyncio.to_thread(
+                    self.api_gateway.update,
+                    enabled=raw_enabled,
+                    access_scope=raw_scope,
+                    api_port=parsed_port,
+                    require_api_key=raw_req_key,
+                    cors_allow_all=raw_cors,
+                    rotate_key=raw_rotate,
+                )
+                try:
+                    await self._reconcile_external_api_listener_unlocked(start_tunnel=True)
+                except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                    # Roll back config & listener state atomically inside the lock!
+                    await asyncio.to_thread(
+                        self.api_gateway.update,
+                        enabled=prev_cfg.enabled,
+                        access_scope=prev_cfg.access_scope,
+                        api_port=prev_cfg.api_port,
+                        require_api_key=prev_cfg.require_api_key,
+                        cors_allow_all=prev_cfg.cors_allow_all,
+                        rotate_key=False,
+                    )
+                    try:
+                        await self._reconcile_external_api_listener_unlocked(start_tunnel=False)
+                    except Exception:
+                        pass
+                    return 400, {}, {"error": {"message": str(exc)}}
+
+                await asyncio.to_thread(
+                    self.store.log_audit,
+                    "external_api_config_updated",
+                    {
+                        "enabled": new_cfg.enabled,
+                        "access_scope": new_cfg.access_scope,
+                        "api_port": new_cfg.api_port,
+                        "require_api_key": new_cfg.require_api_key,
+                        "cors_allow_all": new_cfg.cors_allow_all,
+                        "rotated": bool(raw_rotate),
+                    },
+                )
+                payload = await asyncio.to_thread(
+                    self.api_gateway.build_status,
+                    main_host=self.bound_host,
+                    main_port=self.bound_port,
+                    ext_listening=self._ext_api_server is not None,
+                    ext_bind_host=self._ext_api_host,
+                    ext_bind_port=self._ext_api_port,
+                    include_secret_key=True,
+                )
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "key_auto_created": key_auto_created, "api": payload},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/api/test":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            t0 = time.monotonic()
+            st_m, _h_m, data_m = await self.handle_list_models()
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            models_list = data_m.get("data") if isinstance(data_m, dict) else []
+            self.api_gateway.record_call(
+                protocol="models",
+                method="GET",
+                path="/v1/models",
+                model="",
+                status=st_m,
+                latency_ms=elapsed_ms,
+                source="studio_test",
+            )
+            active_port = self._ext_api_port if (self._ext_api_server is not None and self._ext_api_port > 0) else self.bound_port
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "ok": st_m == 200,
+                    "http_status": st_m,
+                    "latency_ms": elapsed_ms,
+                    "models_count": len(models_list) if isinstance(models_list, list) else 0,
+                    "tested_url": f"http://127.0.0.1:{active_port}/v1/models",
+                    "dedicated_listening": self._ext_api_server is not None,
+                },
+            )
+
         if method == "POST" and path == "/v1/images/generations":
             return await self.handle_media_generation("image_gen", body)
 
@@ -4384,6 +4974,26 @@ class ModelBankServer:
                 {"status": "ok", "experts": self.omni_experts.list_experts()},
             )
 
+        if method == "GET" and path == "/v1/modelbank/kb":
+            if self.config.admin_api_key and not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            q_str = str((query_params.get("q") or [""])[0] or "").strip()
+            raw_lim = (query_params.get("limit") or ["50"])[0]
+            lim = max(1, min(100, _parse_int(raw_lim, "limit", default=50)))
+            if q_str:
+                docs = await asyncio.to_thread(self.store.search_experiences, q_str, lim)
+            else:
+                docs = await asyncio.to_thread(self.store.list_experiences, lim)
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "documents": docs, "count": len(docs)},
+            )
+
         if method == "POST" and path == "/v1/modelbank/kb":
             if not self._check_admin_auth(hdrs):
                 return (
@@ -4392,6 +5002,73 @@ class ModelBankServer:
                     {"error": {"message": "Unauthorized: valid admin API key required"}},
                 )
             return await self.handle_kb_ingest(body)
+
+        if method == "DELETE" and path.startswith("/v1/modelbank/kb/"):
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            raw_id = path[len("/v1/modelbank/kb/") :].strip("/")
+            if not (raw_id.isascii() and raw_id.isdigit()):
+                return 400, {}, {"error": {"message": "Knowledge note ID must be a positive ASCII integer"}}
+            deleted = await asyncio.to_thread(self.store.delete_experience, int(raw_id))
+            if not deleted:
+                return 404, {}, {"error": {"message": f"Knowledge note not found: {raw_id}"}}
+            await asyncio.to_thread(self.store.log_audit, "kb_deleted", {"id": int(raw_id)})
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "deleted_id": int(raw_id)},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/mode":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            new_mode = str(body.get("mode") or "").strip()
+            if new_mode not in VALID_NOTIFICATION_MODES:
+                return (
+                    400,
+                    {},
+                    {"error": {"message": f"Invalid mode={new_mode!r}; expected one of {VALID_NOTIFICATION_MODES}"}},
+                )
+            self.config.notification_mode = new_mode
+            await asyncio.to_thread(self.store.log_audit, "mode_changed", {"mode": new_mode})
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {"status": "ok", "notification_mode": self.config.notification_mode},
+            )
+
+        if method == "POST" and path == "/v1/modelbank/capsule/export":
+            if not self._check_admin_auth(hdrs):
+                return (
+                    401,
+                    {"WWW-Authenticate": "Bearer"},
+                    {"error": {"message": "Unauthorized: valid admin API key required"}},
+                )
+            cap_dir = Path(self.config.data_dir).expanduser().resolve() / "capsules"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            cap_path = cap_dir / f"modelbank_capsule_{time.time_ns()}.tar.gz"
+            manifest = await asyncio.to_thread(
+                self.store.export_capsule,
+                str(cap_path),
+                str(body.get("base_fingerprint") or ""),
+            )
+            return (
+                200,
+                {"X-ModelBank-Mode": self.config.notification_mode},
+                {
+                    "status": "ok",
+                    "capsule_filename": cap_path.name,
+                    "manifest": manifest,
+                },
+            )
 
         return 404, {}, {"error": {"message": f"Not found: {method} {path}"}}
 

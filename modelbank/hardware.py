@@ -7,6 +7,7 @@ deployment planning across:
   - High-Memory Unified APUs: AMD Ryzen AI Max+ 395 / 495 (Strix Halo / Radeon 8060S / 8050S / gfx1151 / gfx1152)
     with 64 GB / 96 GB / 128 GB Unified LPDDR5X via Vulkan / ROCm zero-copy unified heap
   - Apple Silicon: M1 / M2 / M3 / M4 / M5 (Base / Pro / Max / Ultra, 16 GB - 512 GB Unified Memory) via Metal
+  - Google Cloud TPU: v5e / v6e Trillium / v5p single-chip & multi-chip Pod slices via vLLM-TPU / JAX / torch_tpu
   - Discrete High-VRAM NVIDIA & AMD GPUs (16 GB - 96 GB+ CUDA / ROCm / Vulkan)
   - Pure CPU fallback (AVX-512 / AVX2 / ARM64 SIMD physical-core thread tuning)
 
@@ -22,7 +23,9 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -44,9 +47,9 @@ _AMD_UNIFIED_APU_RE = re.compile(
 @dataclass
 class GPUDevice:
     name: str
-    vendor: str  # "nvidia" | "amd" | "apple" | "intel" | "unknown"
+    vendor: str  # "nvidia" | "amd" | "apple" | "tpu" | "intel" | "unknown"
     vram_gb: float
-    backend_api: str  # "cuda" | "rocm" | "vulkan" | "metal" | "cpu"
+    backend_api: str  # "cuda" | "rocm" | "vulkan" | "metal" | "tpu" | "cpu"
     is_unified_memory: bool = False
     is_strix_halo: bool = False
     compute_cap: str = ""
@@ -66,12 +69,14 @@ class HardwareProfile:
     total_ram_gb: float
     available_ram_gb: float
     gpus: List[GPUDevice] = field(default_factory=list)
-    primary_vendor: str = "cpu"  # "nvidia" | "amd" | "apple" | "intel" | "cpu"
-    primary_accelerator: str = "cpu"  # "cuda" | "rocm" | "vulkan" | "metal" | "cpu"
+    primary_vendor: str = "cpu"  # "nvidia" | "amd" | "apple" | "tpu" | "intel" | "cpu"
+    primary_accelerator: str = "cpu"  # "cuda" | "rocm" | "vulkan" | "metal" | "tpu" | "cpu"
     effective_vram_gb: float = 0.0
     is_unified_memory: bool = False
     is_amd_ai_max: bool = False
     is_apple_silicon: bool = False
+    is_tpu: bool = False
+    tpu_chips: int = 0
     installed_runtimes: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -112,7 +117,7 @@ class TierOption:
 @dataclass
 class HardwarePlan:
     profile: HardwareProfile
-    hardware_class: str  # "vram_4gb" | "vram_8gb" | "vram_12gb" | "vram_16_24gb" | "unified_high_mem" | "server_gpu" | "cpu_only"
+    hardware_class: str  # "vram_4gb" | "vram_8gb" | "vram_12gb" | "vram_16_24gb" | "unified_high_mem" | "server_gpu" | "tpu_single" | "tpu_pod" | "cpu_only"
     headline: str
     headline_zh: str
     recommended_tier: TierOption
@@ -560,6 +565,126 @@ def _probe_apple_silicon(os_name: str, arch: str, cpu_brand: str, total_ram_gb: 
     ]
 
 
+_TPU_HBM_GIB_BY_GEN = {
+    "v6e": 31.25,
+    "v5e": 16.0,
+    "v5litepod": 16.0,
+    "v5p": 95.0,
+    "v4": 32.0,
+}
+
+_TPU_MARKETING_BY_GEN = {
+    "v6e": "Trillium",
+    "v5e": "v5e Lite",
+    "v5litepod": "v5e Lite",
+    "v5p": "v5p Pod",
+    "v4": "v4",
+}
+
+
+def _has_google_tpu_pci_device() -> bool:
+    """Confirm physical Google Cloud TPU PCI vendor (0x1ae0) via sysfs PCI or accel device vendor."""
+    for root in (Path("/sys/bus/pci/devices"), Path("/sys/class/accel")):
+        if not root.exists():
+            continue
+        try:
+            for dev in root.iterdir():
+                vf = (dev / "device" / "vendor") if root.name == "accel" else (dev / "vendor")
+                try:
+                    if vf.read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x1ae0":
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return False
+
+
+def _parse_tpu_info_output(tpu_info_out: str) -> List[GPUDevice]:
+    """Parse `tpu-info` stdout into one GPUDevice per physical TPU chip."""
+    if not tpu_info_out:
+        return []
+    m_gen = re.search(r"Accelerator\s+type:\s*(v\d+[a-z]*)", tpu_info_out, re.I)
+    gen = (m_gen.group(1).lower() if m_gen else "unknown")
+    hbm_matches = re.findall(
+        r"\|\s*\d+\s*\|\s*[\d.]+\s*GiB\s*/\s*([\d.]+)\s*GiB\s*\|",
+        tpu_info_out,
+    )
+    chip_rows = re.findall(r"\|\s*/dev/(?:vfio|accel)\d+\s*\|", tpu_info_out)
+    chip_count = max(len(hbm_matches), len(chip_rows))
+    if chip_count <= 0:
+        return []
+    default_hbm = _TPU_HBM_GIB_BY_GEN.get(gen, 16.0)
+    label_suffix = _TPU_MARKETING_BY_GEN.get(gen, "")
+    gen_display = gen if gen != "unknown" else "TPU"
+    title = f"Google Cloud TPU {gen_display}" + (f" {label_suffix}" if label_suffix else "")
+    devices: List[GPUDevice] = []
+    for idx in range(chip_count):
+        hbm_gb = default_hbm
+        if idx < len(hbm_matches):
+            try:
+                parsed_gb = float(hbm_matches[idx])
+                if parsed_gb > 0:
+                    hbm_gb = round(parsed_gb, 2)
+            except ValueError:
+                pass
+        devices.append(
+            GPUDevice(
+                name=f"{title} (chip {idx})" if chip_count > 1 else f"{title} ({gen_display}-1)",
+                vendor="tpu",
+                vram_gb=hbm_gb,
+                backend_api="tpu",
+                compute_cap=gen,
+            )
+        )
+    return devices
+
+
+def _probe_google_tpus(os_name: str) -> List[GPUDevice]:
+    """Detect Google Cloud TPU v5e / v6e Trillium / v5p chips on Linux via tpu-info or confirmed PCI + env."""
+    if os_name != "Linux":
+        return []
+    if shutil.which("tpu-info"):
+        out = _run_probe(["tpu-info"], timeout_s=4.0)
+        parsed = _parse_tpu_info_output(out)
+        if parsed:
+            return parsed
+
+    accel_env = (
+        os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("CLOUD_TPU_ACCELERATOR_TYPE")
+        or ""
+    ).strip().lower()
+    if not accel_env or not _has_google_tpu_pci_device():
+        return []
+    m = re.fullmatch(r"(v\d+[a-z]*)(?:-(\d+))?", accel_env)
+    if not m:
+        return []
+    gen = m.group(1)
+    if gen not in _TPU_HBM_GIB_BY_GEN:
+        return []
+    raw_count = max(1, int(m.group(2) or "1"))
+    # v5p & v4 slice names count TensorCores (2 per physical chip, max 4 local chips/host);
+    # v6e & v5e count chips directly (max 8 local chips/host).
+    if gen in ("v5p", "v4"):
+        chips = min(4, max(1, raw_count // 2))
+    else:
+        chips = min(8, raw_count)
+    hbm_gb = _TPU_HBM_GIB_BY_GEN.get(gen, 16.0)
+    label_suffix = _TPU_MARKETING_BY_GEN.get(gen, "")
+    title = f"Google Cloud TPU {gen}" + (f" {label_suffix}" if label_suffix else "")
+    return [
+        GPUDevice(
+            name=f"{title} (chip {idx})" if chips > 1 else f"{title} ({accel_env})",
+            vendor="tpu",
+            vram_gb=hbm_gb,
+            backend_api="tpu",
+            compute_cap=gen,
+        )
+        for idx in range(chips)
+    ]
+
+
 def _safe_absolute_path_env() -> str:
     """Filter PATH to absolute, non-CWD directories to prevent untrusted CWD binary hijacking (CWE-426)."""
     raw = os.environ.get("PATH", "")
@@ -572,21 +697,44 @@ def _safe_absolute_path_env() -> str:
     return os.pathsep.join(safe_dirs)
 
 
+def _is_trusted_executable(cand: Path) -> bool:
+    """Verify executable exists, is executable, and is not group/world-writable."""
+    try:
+        st = cand.stat()
+        if not stat.S_ISREG(st.st_mode) or not os.access(str(cand), os.X_OK):
+            return False
+        if os.name != "nt" and (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def detect_installed_runtimes() -> Dict[str, str]:
     """Locate locally installed inference engine binaries on sanitized absolute PATH or trusted locations."""
     found: Dict[str, str] = {}
     safe_path = _safe_absolute_path_env()
+    py_bin = str(Path(sys.executable).resolve().parent / "vllm")
     candidates = {
         "llama-server": ["llama-server", str(Path.home() / ".local/bin/llama-server"), "/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"],
         "strata": ["strata", str(Path.home() / ".local/bin/strata"), "/opt/homebrew/bin/strata", "/usr/local/bin/strata"],
-        "vllm": ["vllm", str(Path.home() / ".local/bin/vllm"), "/content/vllm-env/bin/vllm"],
+        "vllm": [
+            "vllm",
+            py_bin,
+            str(Path.home() / ".local/bin/vllm"),
+            "/opt/homebrew/bin/vllm",
+            "/usr/local/bin/vllm",
+            "/content/tpu-vllm-env/bin/vllm",
+            "/content/vllm-env/bin/vllm",
+        ],
     }
     for key, paths in candidates.items():
         for cand in paths:
             if os.sep not in cand and (os.altsep is None or os.altsep not in cand):
                 resolved = shutil.which(cand, path=safe_path) if safe_path else None
             else:
-                resolved = cand if (Path(cand).is_file() and os.access(cand, os.X_OK)) else None
+                cp = Path(cand)
+                resolved = cand if _is_trusted_executable(cp) else None
             if resolved:
                 try:
                     found[key] = str(Path(resolved).resolve())
@@ -616,15 +764,18 @@ def detect_hardware(
     else:
         gpus = []
         gpus.extend(_probe_apple_silicon(os_name, arch, cpu_brand, total_ram_gb))
+        gpus.extend(_probe_google_tpus(os_name))
         gpus.extend(_probe_nvidia_gpus())
         gpus.extend(_probe_amd_gpus(os_name, cpu_brand, total_ram_gb))
 
     runtimes = dict(override_runtimes) if override_runtimes is not None else detect_installed_runtimes()
 
-    # Rank GPUs: prefer highest effective VRAM, preferring discrete CUDA/ROCm or high-mem Unified
-    gpus.sort(key=lambda g: (g.vram_gb, 1 if g.backend_api in ("cuda", "metal", "rocm") else 0), reverse=True)
+    # Rank GPUs/TPUs: prefer highest effective HBM/VRAM, preferring CUDA/Metal/ROCm/TPU
+    gpus.sort(key=lambda g: (g.vram_gb, 1 if g.backend_api in ("cuda", "metal", "rocm", "tpu") else 0), reverse=True)
 
     is_apple = any(g.vendor == "apple" for g in gpus)
+    is_tpu = any(g.vendor == "tpu" for g in gpus)
+    tpu_chips = sum(1 for g in gpus if g.vendor == "tpu")
     is_amd_ai_max = any(g.is_strix_halo for g in gpus) or bool(_AMD_UNIFIED_APU_RE.search(cpu_brand))
     is_unified = any(g.is_unified_memory for g in gpus)
 
@@ -658,6 +809,8 @@ def detect_hardware(
         is_unified_memory=is_unified,
         is_amd_ai_max=is_amd_ai_max,
         is_apple_silicon=is_apple,
+        is_tpu=is_tpu,
+        tpu_chips=tpu_chips,
         installed_runtimes=runtimes,
     )
 
@@ -712,6 +865,21 @@ def _llama_base_cmd(
 def _classify_hardware(p: HardwareProfile) -> Tuple[str, str, str]:
     v = p.effective_vram_gb
     r = p.total_ram_gb
+    if p.primary_vendor == "tpu":
+        tpu_devs = [g for g in p.gpus if g.vendor == "tpu"]
+        gen = (tpu_devs[0].compute_cap if tpu_devs and tpu_devs[0].compute_cap else "v6e").lower()
+        chips = max(1, p.tpu_chips)
+        if v >= 90.0:
+            return (
+                "tpu_pod",
+                f"Google Cloud TPU Pod ({gen}-{chips} · {v:.0f} GB HBM3e) — Native vLLM-TPU FP8 / Expert-Parallel Ready",
+                f"Google Cloud TPU 集群（{gen}-{chips} · {v:.0f} GB HBM3e）— 原生 vLLM-TPU FP8 与专家并行满血加速",
+            )
+        return (
+            "tpu_single",
+            f"Google Cloud TPU ({gen}-{chips} · {v:.1f} GB HBM3e + {r:.0f} GB RAM) — Native TPU W4A16 & Strata Hybrid Ready",
+            f"Google Cloud TPU（{gen}-{chips} · {v:.1f} GB HBM3e + {r:.0f} GB 内存）— 原生 TPU 4-bit / Strata 混算加速就绪",
+        )
     if p.is_amd_ai_max and r >= 48.0:
         return (
             "unified_high_mem",
@@ -1066,7 +1234,7 @@ def build_hardware_plan(
     )
 
     # 7. Server-Class vLLM Official 2D Blockwise FP8 / BF16 (64-96 GB+ Datacenter GPU)
-    use_bf16 = v >= 92.0 and not p.is_unified_memory
+    use_bf16 = v >= 92.0 and not p.is_unified_memory and p.primary_vendor in ("nvidia", "amd")
     fit_vllm = "optimal" if hw_class == "server_gpu" else ("good" if (v >= 62.0 and p.primary_vendor in ("nvidia", "amd") and not p.is_unified_memory) else "incompatible")
     vllm_repo = HF_REPO_BF16 if use_bf16 else HF_REPO_FP8
     tiers.append(
@@ -1103,8 +1271,106 @@ def build_hardware_plan(
         )
     )
 
+    # 8. Google Cloud TPU tiers (included when primary accelerator is Cloud TPU)
+    per_chip_tpu_hbm = min((g.vram_gb for g in p.gpus if g.vendor == "tpu"), default=0.0)
+    if p.primary_vendor == "tpu":
+        xla_cache_dir = str(Path.home() / ".cache" / "modelbank" / "xla")
+        tpu_env = {
+            "PJRT_DEVICE": "TPU",
+            "VLLM_USE_V1": "1",
+            "JAX_COMPILATION_CACHE_DIR": xla_cache_dir,
+        }
+        chips = max(1, p.tpu_chips)
+        tp_size = 8 if chips >= 8 else (4 if chips >= 4 else (2 if chips >= 2 else 1))
+        # Single-chip W4A16 requires >=28 GiB HBM3e ON EACH CHIP (e.g. v6e-1 = 31.25 GiB);
+        # 16 GiB/chip v5e-1 / v5e-2 / v5e-4 cannot hold 20 GB W4A16 on 1 chip -> incompatible (no OOM!).
+        w4_tpu_repo = "ModelBank/ModelBank-MB1-Ultra-W4A16-TPU"
+        fit_tpu_single = (
+            "optimal" if (hw_class == "tpu_single" and per_chip_tpu_hbm >= 28.0 and bool(model_path))
+            else ("good" if per_chip_tpu_hbm >= 28.0 else "incompatible")
+        )
+        tiers.append(
+            TierOption(
+                tier_id="tpu_v6e_single",
+                label=f"Cloud TPU v6e-1 W4A16 ({v:.1f} GB HBM3e · 4-bit XLA)",
+                label_zh=f"Cloud TPU v6e-1 4-bit 加速（{v:.1f} GB HBM3e · vLLM-TPU / XLA）",
+                engine="vllm",
+                accelerator="tpu",
+                repo_id=w4_tpu_repo,
+                artifact=w4_tpu_repo,
+                disk_gb=20.0,
+                min_vram_gb=28.0,
+                min_ram_gb=64.0,
+                fit=fit_tpu_single,
+                fit_reason="Fits 4-bit W4A16 weights (~20 GB) + FP8 KV cache in 31.25 GiB v6e-1 HBM3e (pass local W4 checkpoint via --model-path; v5e-1 16 GB uses Strata).",
+                fit_reason_zh="适配单卡 31.25 GiB v6e-1 HBM3e：4-bit W4A16 权重（~20 GB）+ FP8 KV 缓存不爆显存（16 GB v5e-1 自动回落 Strata 混算）。",
+                estimated_tok_s="65–115 tok/s",
+                context_length=32768,
+                moe_offload_mode="full_gpu",
+                moe_offload_regex="",
+                command_argv=[
+                    "vllm", "serve", model_path or w4_tpu_repo,
+                    "--host", "127.0.0.1",
+                    "--port", str(backend_port),
+                    "--served-model-name", "ModelBank-MB1-Ultra",
+                    "--max-model-len", "32768",
+                    "--kv-cache-dtype", "fp8",
+                    "--enable-prefix-caching",
+                    "--enable-auto-tool-choice",
+                    "--tool-call-parser", "qwen4",
+                    "--reasoning-parser", "qwen4",
+                    "--trust-remote-code",
+                ],
+                env_vars=dict(tpu_env),
+            )
+        )
+        # Gate FP8 (60.2 GB) on >=90 GiB HBM (e.g. v6e-4=125 GiB, v5e-8=128 GiB) and BF16 (113.7 GB) on >=180 GiB (v6e-8=250 GiB, v5p-4=380 GiB)
+        pod_bf16 = v >= 180.0
+        pod_ctx = 131072 if v >= 160.0 else 65536
+        fit_tpu_pod = "optimal" if (hw_class == "tpu_pod" and v >= 90.0) else "incompatible"
+        pod_repo = HF_REPO_BF16 if pod_bf16 else HF_REPO_FP8
+        tiers.append(
+            TierOption(
+                tier_id="tpu_pod_vllm",
+                label=f"Cloud TPU Pod · TP={tp_size} Expert-Parallel ({'BF16' if pod_bf16 else 'FP8'})",
+                label_zh=f"Cloud TPU 集群满血版 · TP={tp_size} 专家并行（{'BF16' if pod_bf16 else 'FP8'}）",
+                engine="vllm",
+                accelerator="tpu",
+                repo_id=pod_repo,
+                artifact=pod_repo,
+                disk_gb=113.7 if pod_bf16 else 60.2,
+                min_vram_gb=180.0 if pod_bf16 else 90.0,
+                min_ram_gb=128.0,
+                fit=fit_tpu_pod,
+                fit_reason=f"Multi-chip TPU Pod serving across {chips} chips with TP={tp_size}, Expert Parallelism & FP8 KV cache (zero OOM margin).",
+                fit_reason_zh=f"多芯片 TPU Pod 原生张量与专家并行（{chips} 芯片 / TP={tp_size}），留足 KV 与 XLA 显存余量。",
+                estimated_tok_s="180–260 tok/s",
+                context_length=pod_ctx,
+                moe_offload_mode="full_gpu",
+                moe_offload_regex="",
+                command_argv=[
+                    "vllm", "serve", model_path or pod_repo,
+                    "--host", "127.0.0.1",
+                    "--port", str(backend_port),
+                    "--served-model-name", "ModelBank-MB1-Ultra",
+                    "--tensor-parallel-size", str(tp_size),
+                    "--enable-expert-parallel",
+                    "--kv-cache-dtype", "fp8",
+                    "--max-model-len", str(pod_ctx),
+                    "--enable-prefix-caching",
+                    "--enable-auto-tool-choice",
+                    "--tool-call-parser", "qwen4",
+                    "--reasoning-parser", "qwen4",
+                    "--trust-remote-code",
+                ],
+                env_vars=dict(tpu_env),
+            )
+        )
+
     # Pick exact #1 recommendation by hardware class
     rec_priority = {
+        "tpu_pod": ["tpu_pod_vllm", "tpu_v6e_single", "strata_compact_v3"],
+        "tpu_single": ["tpu_v6e_single", "strata_compact_v3", "moe_4gb_turbo"] if per_chip_tpu_hbm >= 28.0 else ["strata_compact_v3", "moe_4gb_turbo"],
         "server_gpu": ["vllm_server_flagship", "unified_studio_q6k", "gguf_ud_q4_k_xl"],
         "unified_high_mem": ["unified_studio_q6k", "gguf_ud_q4_k_xl", "strata_compact_v3"],
         "vram_16_24gb": ["gguf_ud_q4_k_xl", "strata_compact_v3", "moe_12gb_hybrid"],
@@ -1142,6 +1408,9 @@ def build_hardware_plan(
     elif p.is_apple_silicon:
         tips.append("Apple Silicon Metal detected: pinned to performance cores with Flash Attention + Q8_0 KV cache to maximize unified memory bandwidth.")
         tips_zh.append("已识别 Apple Silicon M 系列芯片：自动绑定性能大核 + Metal Flash Attention + Q8_0 KV 缓存，榨干统一内存带宽。")
+    elif p.primary_vendor == "tpu":
+        tips.append("Google Cloud TPU detected: enable Transparent Hugepages (`echo always > /sys/kernel/mm/transparent_hugepage/enabled`) and keep JAX_COMPILATION_CACHE_DIR under ~/.cache/modelbank/xla for fast cold starts.")
+        tips_zh.append("已识别 Google Cloud TPU：建议开启 Transparent Hugepages 并将 JAX_COMPILATION_CACHE_DIR 持久化在 ~/.cache/modelbank/xla 以加速 XLA 冷启动。")
     elif p.primary_vendor == "nvidia":
         tips.append("NVIDIA CUDA detected: Flash Attention + Q8_0 KV cache enabled for maximum throughput and minimal VRAM footprint.")
         tips_zh.append("已识别 NVIDIA CUDA 显卡：已开启 Flash Attention 与 Q8_0 KV 缓存量化，兼顾吞吐与极低显存占用。")

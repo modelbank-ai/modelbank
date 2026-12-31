@@ -1016,6 +1016,35 @@ class DiskEvolveStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def list_experiences(self, limit: int = 50) -> List[Dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, category, title, content, keywords, source, confidence, created_at, updated_at "
+                "FROM experience_bank WHERE superseded_by IS NULL "
+                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_experience(self, exp_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE experience_bank SET superseded_by = -1, updated_at = ? "
+                "WHERE id = ? AND superseded_by IS NULL",
+                (time.time(), int(exp_id)),
+            )
+            changed = cur.rowcount > 0
+            if changed:
+                if self.fts5_enabled:
+                    self._conn.execute(
+                        "DELETE FROM experience_bank_fts WHERE exp_id = ?",
+                        (int(exp_id),),
+                    )
+                self._bump_kb_version_locked()
+            self._conn.commit()
+            return changed
+
     def search_experiences(
         self,
         query: str,

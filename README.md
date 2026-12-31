@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.1.0-0A0A0A?style=flat-square" alt="v1.1.0" />
+  <img src="https://img.shields.io/badge/release-v2.0.0-0A0A0A?style=flat-square" alt="v2.0.0" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20(Commercial%20Free)-007552?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20external%20(pure%20stdlib)-22C55E?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-18181B?style=flat-square" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-69%2F69%20passing-16A34A?style=flat-square" alt="69/69 Chaos & Security Tests" />
+  <img src="https://img.shields.io/badge/chaos%20%26%20security%20tests-71%2F71%20passing-16A34A?style=flat-square" alt="71/71 Chaos & Security Tests" />
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 </p>
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.1.0`)**: ✅ **LIVE NOW** — Desktop apps for macOS / Windows / Linux + zero-dependency Python package with **Pluggable Hot-Swappable Skill Cartridges (`xhigh`-Isolated)** and **4G/8G/12G Universal Auto-Tuner** (run today with any open-weight model — e.g. `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3 / vLLM / llama.cpp!).
+> - **`ModelBank` Engine & Studio (`v2.0.0`)**: ✅ **LIVE NOW** — All-new **Studio 2.0** desktop apps for macOS / Windows / Linux + zero-dependency Python package featuring **Multi-Protocol External API Server** (OpenAI Chat + Responses + Anthropic Messages, LAN / Cloudflare Tunnel / Tailscale, 1-Click Connect for OpenCode / Codex CLI / Claude Code / Cursor), **Google Cloud TPU (`v5e` / `v6e` Trillium)** + **4G/8G/12G GPU / Apple Metal / Ryzen AI Max+** Auto-Tuner, and **Pluggable `xhigh`-Isolated Skill Cartridges**!
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ## Download ModelBank App (macOS · Windows · Linux · Python)
@@ -65,7 +65,7 @@ modelbank run             # Launch tuned local engine + ModelBank Studio in one 
 
 ```bash
 # Python universal wheel (zero third-party dependencies)
-pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-1.1.0-py3-none-any.whl
+pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-2.0.0-py3-none-any.whl
 modelbank desktop
 
 # Pluggable Skill Cartridges (zero base retraining + xhigh zero-regression isolation)
@@ -89,9 +89,10 @@ Most consumer workstations and laptops have **≤ 12 GB VRAM**. Because `ModelBa
 | **Apple Silicon (M1–M5)** | Base / Pro / Max / Ultra (`16–512 GB` Unified Memory, `Metal`) | **`strata_compact_v3`** (16–32 GB) · **`gguf_ud_q4_k_xl`** (48–64 GB) · **`unified_studio_q6k`** (96 GB+, P-core pinned Metal) | `25–105 tok/s` |
 | **16–24 GB Desktop GPU** | NVIDIA RTX 4080 / 4090 / 5090 · AMD RX 7900 XTX (`CUDA` / `ROCm` / `Vulkan`) | **`gguf_ud_q4_k_xl`** (`UD-Q4_K_XL`, zero-offload on ≥40 GB or light partial offload) | `40–110 tok/s` |
 | **64–96 GB+ Server GPU** | NVIDIA H100 / H200 / RTX PRO 6000 Blackwell · AMD MI300X (`CUDA` / `ROCm`) | **`vllm_server_flagship`** (`Official 2D FP8` or `BF16` via `vLLM >= 0.36.0`) | `150–165 tok/s` |
+| **Google Cloud TPU** | Cloud TPU `v6e-1` Trillium (31.2 GB HBM3e) · `v6e-4` (125 GB) · `v6e-8` / `v5p` | **`tpu_v6e_single`** (W4A8 / AWQ) · **`tpu_pod_vllm`** (FP8 / BF16 via `vllm-tpu`) | `110–350+ tok/s` |
 | **Pure CPU-Only** | x86_64 AVX2/AVX-512 & ARM64 (`≥ 16 GB RAM`) | **`strata_compact_v3`** or **`moe_4gb_turbo`** (`-ngl 0` sparse 3B-active physical-core tuned) | `6–14 tok/s` |
 
-- **Zero-Bloat Studio UX**: Streamlined left rail with **3 primary tabs** (*New Chat*, *Models & Hardware*, *Knowledge Capsule*) + collapsible *Advanced* drawer (*Storage & Cluster*, *Omni Experts*) and a **1-Click Local Engine Launcher** right inside *Models & Hardware*.
+- **ModelBank Studio 2.0 UX**: Calm minimalist 5-view desktop workspace (*New Chat*, *Models*, *API Server*, *Library*, *Create*), zero native `<select>` popups, sandboxed Live Code Preview, `⌘K` Command Palette, and a **1-Click External API & Connect Hub** supporting **OpenAI `/v1/chat/completions`**, **OpenAI `/v1/responses`** (Codex CLI), and **Anthropic `/v1/messages`** (Claude Code) over Localhost, LAN (`0.0.0.0`), Cloudflare Quick Tunnel, or Tailscale.
 - **Managed Control-Plane APIs**: `GET /v1/modelbank/hardware`, `GET /v1/modelbank/runtime/status`, `POST /v1/modelbank/runtime/start`, `POST /v1/modelbank/runtime/stop` (CSRF-hardened, admin-key protected, live `HotPlugBackendPool` auto-registration & graceful drain on stop).
 
 ---
@@ -123,7 +124,7 @@ Most consumer workstations and laptops have **≤ 12 GB VRAM**. Because `ModelBa
 **ModelBank Engine** is co-designed alongside **[`ModelBank/ModelBank-MB1-Ultra`](https://huggingface.co/ModelBank)** — our flagship **35B-total / 3B-active Mixture-of-Experts (256 experts + lossless Vision)** model. Run it seamlessly across consumer GPUs (Strata v3 4-tier streaming), Apple Silicon & workstations (Dynamic 2.0 GGUF via `llama.cpp`), or datacenter clusters (2D Blockwise FP8 / BF16 via `vLLM`).
 
 > **Release Status & Launch Window**
-> - **`ModelBank` Engine & Studio (`v1.1.0`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, or llama.cpp.
+> - **`ModelBank` Engine & Studio (`v2.0.0`)**: ✅ **LIVE NOW** — deploy today with `Qwen/Qwen4-35B-A3B` or already-live `maxhuangmax/Qwen4-35B-A3B-ApexRL-Max` via Strata v3, vLLM, vllm-tpu, or llama.cpp.
 > - **`ModelBank-MB1-Ultra` Weights (BF16 / Official 2D FP8 / Dynamic 2.0 GGUF / Native Strata v3)**: ⏳ **Final 1,650-Problem Zero-Regression Gate in Progress — Conservative Release Window: Within 24–48 Hours (Dec 30–31, 2026)**. Follow **[`huggingface.co/ModelBank`](https://huggingface.co/ModelBank)** and **[`@MaxChinaMax`](https://x.com/MaxChinaMax)** for the exact weight drop announcement!
 
 ---
@@ -165,22 +166,22 @@ Zero external CDNs, zero build step — launch `modelbank serve` and open **`htt
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/chat_light_zh.png" alt="ModelBank Studio — Light Mode (ZH)" /><br/>
-      <sub><strong>Chat Studio · Swiss Light (ZH)</strong></sub>
+      <img src="assets/screenshots/chat_light_zh.png" alt="ModelBank Studio 2.0 — Light Mode (ZH)" /><br/>
+      <sub><strong>Studio 2.0 · Calm Minimalist Chat (ZH)</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/chat_dark_zh.png" alt="ModelBank Studio — Dark Mode (ZH)" /><br/>
-      <sub><strong>Chat Studio · Pure-Black Dark (ZH)</strong></sub>
+      <img src="assets/screenshots/api_server_light_zh.png" alt="ModelBank Studio 2.0 — Multi-Protocol External API Server & Connect Hub" /><br/>
+      <sub><strong>External API Server &amp; 1-Click Connect Hub</strong></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/chat_light_en.png" alt="ModelBank Studio — Light Mode (EN)" /><br/>
-      <sub><strong>Chat Studio · Swiss Light (EN)</strong></sub>
+      <img src="assets/screenshots/chat_dark_zh.png" alt="ModelBank Studio 2.0 — Pure Obsidian Dark Mode" /><br/>
+      <sub><strong>Obsidian Dark Mode · API &amp; Key Protection</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/cluster_light_zh.png" alt="ModelBank Studio — 4-Tier Storage & Hot-Plug Cluster" /><br/>
-      <sub><strong>4-Tier Memory Fabric &amp; Hot-Plug Cluster</strong></sub>
+      <img src="assets/screenshots/cluster_light_zh.png" alt="ModelBank Studio 2.0 — Universal Hardware & Cloud TPU Auto-Tuner" /><br/>
+      <sub><strong>Universal Hardware &amp; Cloud TPU Auto-Tuner</strong></sub>
     </td>
   </tr>
 </table>

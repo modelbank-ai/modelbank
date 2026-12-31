@@ -2,6 +2,25 @@
 
 All notable changes to **ModelBank** (`ModelBank Engine` + `ModelBank Studio`) are documented in this file.
 
+## [2.0.0] - 2026-12-31
+
+### Added
+- **ModelBank Studio 2.0 — Calm Desktop Minimalist Redesign (`modelbank/ui.py`, `assets/modelbank_theme.css`)**:
+  - Ground-up Swiss Monochrome + Live Emerald desktop interface with the unified official **ModelBank.** double-lined geometric `M` + emerald dot brand mark (inline vector SVG + `/assets/icons/modelbank_app_icon.png` favicon).
+  - Clean 5-destination sidebar (`New chat`, `Models`, `API Server`, `Library`, `Create`) + `Recents` history, centered floating composer pill with progressive-disclosure `+` capability menu, unified Model + 4-tier Effort selector (`Off / Low / High / XHigh`), `0 / 128k` context meter ring, collapsible System Inspector & sandboxed Live Code Preview drawers, 2-pane macOS Settings modal, and `⌘K` keyboard Command Palette.
+  - Eliminated **100% of native HTML `<select>` popups** and crude text glyphs — replaced with custom accessible Radix/macOS dropdowns (`.mb-dd`, arrow-key navigation, 2-layer `Escape`, auto-upward overflow protection) and crisp uniform stroke SVG icons.
+- **Multi-Protocol External API Server & 1-Click Connect Hub (`modelbank/api_gateway.py`, `modelbank/server.py`, `modelbank/ui.py`)**:
+  - Native **OpenAI Chat Completions (`/v1/chat/completions`)**, **OpenAI Responses API (`/v1/responses`, sync + SSE)** for Codex CLI & OpenAI Agents SDK, and **Anthropic Messages API (`/v1/messages`, sync + SSE with `thinking` + `tool_use` / `tool_result`)** for Claude Code & Anthropic SDKs — all inheriting WebGuard, Knowledge Vault, ToolGuard, and Skill Cartridges automatically.
+  - 4-scope live Access Control (`This PC 127.0.0.1`, `Local Network 0.0.0.0`, `Cloudflare Quick Tunnel` via managed `cloudflared` with URL-only filtered output, and `Tailscale` fail-closed binding) with hot-toggleable dedicated external listener that strictly isolates UI & `/v1/modelbank/*` admin routes (`404` on external ports).
+  - Cryptographic `sk-mb-...` Bearer / `x-api-key` auth (`hmac.compare_digest` over UTF-8 bytes, fail-closed, `0o600` atomic persistence, auto-enabled on LAN/Tunnel), optional browser CORS toggle on public inference routes only, live 1-click connectivity test, and pre-filled 1-click Connect snippets for **OpenCode**, **Codex CLI**, **Claude Code**, **Cursor / Cline**, **Hermes / OpenClaw**, and **Python / curl**.
+- **Native Google Cloud TPU (`v5e` / `v5p` / `v6e` Trillium) Hardware Auto-Tuner (`modelbank/hardware.py`, `modelbank/runtime_manager.py`, `modelbank/cli.py`)**:
+  - Pure-stdlib TPU detection via `tpu-info`, `/dev/vfio/*`, and PCI vendor `0x1ae0` confirmation with accurate per-chip HBM3e gating (`v6e-1` 31.25 GiB W4A8/AWQ, `v6e-4` 125 GiB FP8, `v6e-8` / `v5p-4` BF16, `v5e-1`/`v5e-4` OOM protection) and safe `vllm-tpu` launch command generation (`PJRT_DEVICE=TPU`, `VLLM_USE_V1=1`, `JAX_COMPILATION_CACHE_DIR`). Verified live on real Google Cloud **TPU `v6e-1` Trillium** (`70/70` tests passing).
+- **Control-Plane API & Security Expansion (`modelbank/server.py`, `modelbank/storage.py`)**:
+  - Added `GET/DELETE /v1/modelbank/kb` (with FTS5 cleanup), `POST /v1/modelbank/mode`, `POST /v1/modelbank/capsule/export`, `GET /v1/modelbank/api/status`, `POST /v1/modelbank/api/config` (transactional bind-before-close + rollback), and `POST /v1/modelbank/api/test`.
+  - Unauthenticated `/v1/modelbank/status` and `/v1/modelbank/api/status` redact paths, URLs, audit trails, and secret API keys when `admin_api_key` is set.
+  - Bundled `assets/icons/modelbank_app_icon.png` into all macOS / Windows / Linux standalone desktop builds.
+  - Verified with **71/71 unit, security, protocol & chaos tests** (including `node --check` on Studio JS and `-W error py_compile`) and dual independent adversarial cross-audits (`0 rejects`).
+
 ## [1.1.0] - 2026-12-31
 
 ### Added
