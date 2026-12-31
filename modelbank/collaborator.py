@@ -39,7 +39,11 @@ import ast
 import asyncio
 import copy
 import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence, Tuple, Union
@@ -195,6 +199,114 @@ _PLACEHOLDER_RE = re.compile(
     r"(?:#|//)\s*(?:TODO|FIXME)\b|\.\.\.\s*(?:rest\s+of|omitted|implement\s+here)",
     re.IGNORECASE,
 )
+
+
+_ISOLATED_PY_BOOTSTRAP = r"""
+import os as _os
+import sys as _sys
+
+_SANDBOX_ROOT = _os.path.realpath(_sys.argv[1])
+_TARGET_SCRIPT = _os.path.realpath(_sys.argv[2])
+
+try:
+    import resource as _res
+    for _lim, _val in (
+        (_res.RLIMIT_CPU, (3, 3)),
+        (_res.RLIMIT_FSIZE, (1048576, 1048576)),
+        (_res.RLIMIT_NOFILE, (64, 64)),
+    ):
+        try:
+            _res.setrlimit(_lim, _val)
+        except Exception:
+            pass
+except Exception:
+    pass
+
+_BLOCKED_EVENTS = frozenset({
+    "os.system", "os.popen", "os.exec", "os.spawn", "os.fork", "os.forkpty",
+    "os.kill", "os.posix_spawn", "os.listdir", "os.scandir", "os.walk",
+    "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.chmod", "os.chown",
+    "subprocess.Popen", "socket.connect", "socket.bind", "socket.getaddrinfo",
+    "socket.create_connection", "urllib.Request", "http.client.connect",
+    "ctypes.dlopen", "ctypes.dlsym", "shutil.rmtree", "shutil.copyfile",
+})
+
+def _mb_audit_hook(event, args):
+    if event in _BLOCKED_EVENTS:
+        raise PermissionError(f"Isolated verifier blocked event: {event}")
+    if event == "open":
+        path_arg = args[0]
+        raw_mode = args[1] if len(args) > 1 else "r"
+        raw_flags = args[2] if len(args) > 2 else 0
+        if isinstance(raw_flags, int) and (raw_flags & (_os.O_WRONLY | _os.O_RDWR | _os.O_CREAT | _os.O_TRUNC | _os.O_APPEND)):
+            raise PermissionError(f"Isolated verifier blocked write flags: {path_arg}")
+        if isinstance(raw_mode, int) and (raw_mode & (_os.O_WRONLY | _os.O_RDWR | _os.O_CREAT | _os.O_TRUNC | _os.O_APPEND)):
+            raise PermissionError(f"Isolated verifier blocked write open flags: {path_arg}")
+        mode_arg = str(raw_mode or "r")
+        if isinstance(path_arg, (str, bytes)):
+            p_str = path_arg.decode("utf-8", errors="ignore") if isinstance(path_arg, bytes) else path_arg
+            rp = _os.path.realpath(p_str)
+            if any(m in mode_arg for m in ("w", "a", "+", "x")):
+                raise PermissionError(f"Isolated verifier blocked write open: {p_str}")
+            if not (rp == _TARGET_SCRIPT or rp.startswith(_SANDBOX_ROOT + _os.sep)):
+                # Allow stdlib .py/.pyc reads needed by imports inside Python prefix only
+                _pfx = _os.path.realpath(_sys.base_prefix)
+                if not rp.startswith(_pfx + _os.sep):
+                    raise PermissionError(f"Isolated verifier blocked read outside sandbox: {p_str}")
+
+with open(_TARGET_SCRIPT, "r", encoding="utf-8") as _f:
+    _SRC = _f.read()
+_CODE = compile(_SRC, "<candidate>", "exec")
+_sys.addaudithook(_mb_audit_hook)
+_NS = {"__name__": "__main__", "__file__": "<candidate>"}
+exec(_CODE, _NS, _NS)
+"""
+
+
+def run_sandboxed_python_verify(
+    code: str,
+    test_code: str = "",
+    timeout_s: float = 3.0,
+) -> Tuple[bool, str]:
+    """Execute a Python candidate in an audit-hook + rlimit isolated `-I -S` subprocess.
+
+    Blocks host filesystem enumeration/writes, sockets/network, subprocess/exec, and ctypes via
+    `sys.addaudithook` + POSIX `rlimit`s. (For untrusted multi-tenant workloads, pair with an OS
+    container/microVM.)
+    """
+    src = (code or "").strip()
+    if not src:
+        return False, "empty_code"
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        return False, f"syntax_error:L{exc.lineno}:{exc.msg}"
+
+    combined = src + ("\n\n" + test_code.strip() if test_code and test_code.strip() else "")
+    with tempfile.TemporaryDirectory(prefix="mb_verify_") as td:
+        boot = os.path.join(td, "_boot.py")
+        script = os.path.join(td, "cand.py")
+        with open(boot, "w", encoding="utf-8") as bf:
+            bf.write(_ISOLATED_PY_BOOTSTRAP)
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(combined)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", boot, td, script],
+                cwd=td,
+                env={"PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True,
+                text=True,
+                timeout=max(0.5, min(15.0, float(timeout_s))),
+            )
+            if proc.returncode == 0:
+                return True, "exec_ok"
+            err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+            return False, f"exec_fail:{err[-300:]}"
+        except subprocess.TimeoutExpired:
+            return False, "exec_timeout"
+        except Exception as exc:
+            return False, f"exec_error:{type(exc).__name__}"
 
 
 def _balanced_braces(code: str) -> bool:
@@ -513,10 +625,12 @@ class MultiExpertCollaborator:
         config: ModelBankConfig,
         store: DiskEvolveStore,
         web_gateway: Optional[CrashProofWebGateway] = None,
+        candidate_scorer: Optional[Callable[[str, str], float]] = None,
     ) -> None:
         self.config = config
         self.store = store
         self.web_gateway = web_gateway
+        self.candidate_scorer = candidate_scorer
 
         # Live runtime metrics
         self.total_evaluations: int = 0
@@ -621,9 +735,10 @@ class MultiExpertCollaborator:
         invoke_backend: BackendInvokeFn,
         parallel_k: int,
         remaining_timeout_s: float,
+        profile: str = "science_math_arc",
     ) -> List[Tuple[Dict[str, Any], str, str, bool, List[VerifierCheck], List[str]]]:
-        """Dispatch K diverse parallel specialist drafts via native asyncio.gather (keeping surviving candidates)."""
-        k = max(2, min(3, int(parallel_k)))
+        """Dispatch K (2..8) diverse parallel specialist drafts concurrently via asyncio.gather."""
+        k = max(2, min(8, int(parallel_k)))
         perspectives = [
             (
                 "Candidate A (First-Principles Analytical Expert): Solve step-by-step from formal "
@@ -640,15 +755,41 @@ class MultiExpertCollaborator:
                 "and counterexamples and conclude clearly with `Final Answer: <value>`.",
                 0.25,
             ),
+            (
+                "Candidate D (Adversarial Stress-Test Expert): Actively look for subtle off-by-one, "
+                "overflow, sign, or degenerate-case traps before concluding.",
+                0.45,
+            ),
+            (
+                "Candidate E (Constructive Proof / Algorithm Expert): Derive a clean minimal construction "
+                "and double-check every invariant explicitly.",
+                0.30,
+            ),
+            (
+                "Candidate F (Backward-Verification Expert): Work backward from candidate solutions "
+                "to confirm necessity and sufficiency.",
+                0.40,
+            ),
+            (
+                "Candidate G (Small-N Empirical Check Expert): Test small concrete cases first, "
+                "then generalize rigorously.",
+                0.50,
+            ),
+            (
+                "Candidate H (Formal Audit Expert): Eliminate hidden assumptions and verify edge "
+                "conditions completely.",
+                0.20,
+            ),
         ][:k]
 
         per_call_timeout = max(0.5, float(remaining_timeout_s))
+        sys_prefix = _SPECIALIST_SYSTEM_PROMPTS.get(profile, _SPECIALIST_SYSTEM_PROMPTS["science_math_arc"])
         payloads: List[Dict[str, Any]] = []
         for directive, temp in perspectives:
             cand_payload = copy.deepcopy(base_payload)
             cand_payload["messages"] = self._inject_role_prompt(
                 working_messages,
-                f"{_SPECIALIST_SYSTEM_PROMPTS['science_math_arc']}\n{directive}",
+                f"{sys_prefix}\n{directive}",
             )
             cand_payload["temperature"] = temp
             payloads.append(cand_payload)
@@ -667,13 +808,13 @@ class MultiExpertCollaborator:
                 continue
             resp_obj, node_id = item
             text = self._extract_content(resp_obj)
-            v_ok, v_checks, v_issues = run_deterministic_validators("science_math_arc", text)
+            v_ok, v_checks, v_issues = run_deterministic_validators(profile, text)
             survivors.append((resp_obj, node_id, text, v_ok, v_checks, v_issues))
 
         if not survivors:
             if first_exc is not None:
                 raise first_exc
-            raise RuntimeError("All parallel science candidates failed")
+            raise RuntimeError("All parallel specialist candidates failed")
         return survivors
 
     async def run(
@@ -757,15 +898,20 @@ class MultiExpertCollaborator:
         rounds = 1
 
         try:
+            opts = req_body.get("modelbank_options") if isinstance(req_body.get("modelbank_options"), dict) else {}
+            req_k = opts.get("parallel_k")
+            eff_k = int(req_k) if isinstance(req_k, int) and not isinstance(req_k, bool) and req_k >= 1 else int(self.config.collaboration_parallel_k)
             use_parallel = (
-                profile == "science_math_arc"
+                profile in ("science_math_arc", "terminal_swe")
                 and mode == "multi_expert"
-                and int(self.config.collaboration_parallel_k) >= 2
+                and eff_k >= 2
+                and (profile == "science_math_arc" or isinstance(req_k, int))
             )
             if use_parallel:
                 self.parallel_consensus_runs += 1
-                k = int(self.config.collaboration_parallel_k)
-                experts_invoked.append(f"science_math_parallel_x{k}")
+                k = max(2, min(8, eff_k))
+                tag_prefix = "science_math" if profile == "science_math_arc" else profile
+                experts_invoked.append(f"{tag_prefix}_parallel_x{k}")
                 remaining = max(0.5, deadline - time.perf_counter())
                 cand_results = await self._run_parallel_science_candidates(
                     base_payload=base_payload,
@@ -773,13 +919,39 @@ class MultiExpertCollaborator:
                     invoke_backend=_guarded_invoke,
                     parallel_k=k,
                     remaining_timeout_s=remaining,
+                    profile=profile,
                 )
                 parallel_candidates = len(cand_results)
                 answers = [extract_canonical_answer(c[2]) for c in cand_results]
                 non_empty = [a for a in answers if a]
                 consensus_agreed = (len(set(non_empty)) <= 1) if non_empty else True
 
-                chosen = next((c for c in cand_results if c[3]), cand_results[0])
+                # Majority-vote + deterministic validator + optional PackExpert neural verifier ranking
+                ans_counts: Dict[str, int] = {}
+                for a in non_empty:
+                    ans_counts[a] = ans_counts.get(a, 0) + 1
+
+                # Offload optional sync PackExpert neural candidate scorer to worker thread (never block event loop!)
+                neural_scores: List[float] = [0.5] * len(cand_results)
+                if self.candidate_scorer is not None:
+                    scorer_fn = self.candidate_scorer
+
+                    async def _score_one(resp_txt: str) -> float:
+                        try:
+                            return float(await asyncio.to_thread(scorer_fn, user_prompt, resp_txt))
+                        except Exception:
+                            return 0.5
+
+                    neural_scores = list(await asyncio.gather(*(_score_one(c[2]) for c in cand_results)))
+
+                def _rank_candidate(idx_cand: Tuple[int, Any]) -> Tuple[int, float, int]:
+                    idx_i, cand_t = idx_cand
+                    det_pass = 1 if cand_t[3] else 0
+                    votes = ans_counts.get(answers[idx_i], 0) if answers[idx_i] else 0
+                    return (det_pass, neural_scores[idx_i] + 0.15 * votes, -idx_i)
+
+                ranked = sorted(enumerate(cand_results), key=_rank_candidate, reverse=True)
+                chosen = ranked[0][1]
                 draft_resp, served_node, draft_text, det_ok, det_checks, det_issues = chosen
                 candidates_summary_for_critic = "\n\n".join(
                     f"[Candidate {idx + 1} | extracted_answer={answers[idx] or 'unknown'}]\n{c[2][:1800]}"

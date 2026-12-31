@@ -30,6 +30,15 @@ from .desktop import (
 from .collaborator import classify_task_profile
 from .evolve_loop import AdaptiveBanditRouter
 from .hardware import build_hardware_plan, detect_hardware
+from .mbpack import (
+    VALID_DOMAINS,
+    VALID_TTL_CLASSES,
+    MBPackRecord,
+    MBPackRegistry,
+    audit_mbpack,
+    build_mbpack_from_folder,
+    compact_mbpack,
+)
 from .ram_cache import probe_ramdisk_availability
 from .runtime_manager import ManagedRuntimeManager
 from .server import __version__, run_server
@@ -345,6 +354,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_pv.add_argument("--bucket", default="", help="Context bucket (auto-classified from --prompt when omitted)")
     p_sk_pv.add_argument("--backend-type", default="custom", choices=VALID_BACKEND_TYPES)
 
+    # modelbank pack (.mbpack v1.0 Open Knowledge & Skill Cartridge Standard)
+    p_pk = sub.add_parser(
+        "pack",
+        help="Build, audit, mount, query, ingest, and LSM-compact portable .mbpack v1.0 knowledge vaults",
+    )
+    p_pk.add_argument("--data-dir", default="./modelbank_data", help="ModelBank data directory (default: ./modelbank_data)")
+    pk_sub = p_pk.add_subparsers(dest="pack_action")
+
+    p_pk_ls = pk_sub.add_parser("list", help="List mounted .mbpack vaults")
+    p_pk_ls.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_pk_bd = pk_sub.add_parser("build", help="Build a finalized, SHA-256 verified .mbpack from a folder")
+    p_pk_bd.add_argument("--src", required=True, help="Source folder of .md/.txt/.py/.json/.jsonl files")
+    p_pk_bd.add_argument("--out", required=True, help="Output .mbpack directory path")
+    p_pk_bd.add_argument("--pack-id", required=True, help="Unique lowercase pack_id")
+    p_pk_bd.add_argument("--name", default="", help="Human-readable pack name")
+    p_pk_bd.add_argument("--domain", default="general", choices=VALID_DOMAINS)
+    p_pk_bd.add_argument("--ttl-class", default="evergreen_1y", choices=VALID_TTL_CLASSES)
+    p_pk_bd.add_argument("--trust-score", type=float, default=0.90)
+    p_pk_bd.add_argument("--codec", default="zlib", choices=("zlib", "raw", "zstd"))
+
+    p_pk_au = pk_sub.add_parser("audit", help="Verify SHA-256 tree, SQLite safety, MBSQ contract, and temporal stats")
+    p_pk_au.add_argument("pack_dir", help="Path to .mbpack directory")
+    p_pk_au.add_argument("--encoder-id", default="", help="Optional expected MBSQ encoder_id")
+
+    p_pk_mt = pk_sub.add_parser("mount", help="Audit and mount a verified .mbpack into ModelBank")
+    p_pk_mt.add_argument("pack_dir", help="Path to .mbpack directory")
+    p_pk_mt.add_argument("--disabled", action="store_true", help="Mount in disabled state")
+
+    p_pk_um = pk_sub.add_parser("unmount", help="Unmount a .mbpack by pack_id")
+    p_pk_um.add_argument("pack_id", help="Mounted pack_id to unmount")
+
+    p_pk_cp = pk_sub.add_parser("compact", help="Run SIGBUS-safe atomic LSM temporal compaction on a .mbpack")
+    p_pk_cp.add_argument("pack_dir", help="Path to .mbpack directory (or mounted pack_id with --by-id)")
+    p_pk_cp.add_argument("--by-id", action="store_true", help="Treat argument as a mounted pack_id")
+    p_pk_cp.add_argument("--drop-all-expired", action="store_true", help="Drop all expired records (including monthly/evergreen)")
+
+    p_pk_qr = pk_sub.add_parser("query", help="Query mounted .mbpack cluster shards with temporal decay + RRF")
+    p_pk_qr.add_argument("text", help="Search query (supports EN + CJK bigrams)")
+    p_pk_qr.add_argument("--top-k", type=int, default=5)
+    p_pk_qr.add_argument("--domain", default="", help="Optional domain filter")
+    p_pk_qr.add_argument("--include-expired", action="store_true")
+
+    p_pk_ig = pk_sub.add_parser("ingest", help="Ingest a verified record into a managed .mbpack")
+    p_pk_ig.add_argument("--pack-id", default="live_web_vault")
+    p_pk_ig.add_argument("--title", required=True)
+    p_pk_ig.add_argument("--body", required=True)
+    p_pk_ig.add_argument("--domain", default="")
+    p_pk_ig.add_argument("--ttl-class", default="")
+    p_pk_ig.add_argument("--trust-score", type=float, default=0.85)
+    p_pk_ig.add_argument("--source-url", default="")
+
     return parser
 
 
@@ -574,6 +635,87 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 0
         except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
             print(f"[ModelBank] Skill error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.command == "pack":
+        act = args.pack_action or "list"
+        try:
+            if act == "build":
+                m = build_mbpack_from_folder(
+                    src_dir=args.src,
+                    out_dir=args.out,
+                    pack_id=args.pack_id,
+                    name=args.name,
+                    domain=args.domain,
+                    ttl_class=args.ttl_class,
+                    trust_score=args.trust_score,
+                    codec=args.codec,
+                )
+                _print_utf8(json.dumps(m.to_dict(), indent=2, ensure_ascii=False))
+                return 0
+            if act == "audit":
+                rep = audit_mbpack(args.pack_dir, expected_encoder_id=args.encoder_id or None)
+                _print_utf8(json.dumps(rep, indent=2, ensure_ascii=False))
+                return 0 if rep.get("ok") else 1
+            reg = MBPackRegistry(args.data_dir)
+            try:
+                if act == "list":
+                    data = reg.list_packs()
+                    if getattr(args, "json", False):
+                        _print_utf8(json.dumps(data, indent=2, ensure_ascii=False))
+                    else:
+                        _print_utf8(f"ModelBank .mbpack v{data['spec_version']} Vaults ({data['enabled']}/{data['total']} enabled)")
+                        _print_utf8("-" * 72)
+                        for p in data["packs"]:
+                            st = "ON " if p["enabled"] else "OFF"
+                            _print_utf8(
+                                f"  [{st}] {p['pack_id']:22s} | {p['domain']:12s} | recs={p['active_count']}/{p['record_count']} | shard={p['shard_id']}/{p['shard_count']} | {p['name']}"
+                            )
+                    return 0
+                if act == "mount":
+                    rep = reg.mount(args.pack_dir, enabled=not args.disabled)
+                    _print_utf8(json.dumps(rep, indent=2, ensure_ascii=False))
+                    return 0
+                if act == "unmount":
+                    ok = reg.unmount(args.pack_id)
+                    if not ok:
+                        print(f"[ModelBank] MBPack not mounted: {args.pack_id}", file=sys.stderr)
+                        return 1
+                    _print_utf8(json.dumps({"status": "ok", "unmounted": args.pack_id}, ensure_ascii=False))
+                    return 0
+                if act == "compact":
+                    if args.by_id:
+                        rep = reg.compact_pack(args.pack_dir, drop_all_expired=bool(args.drop_all_expired))
+                    else:
+                        rep = compact_mbpack(args.pack_dir, drop_all_expired=bool(args.drop_all_expired))
+                    _print_utf8(json.dumps(rep, indent=2, ensure_ascii=False))
+                    return 0
+                if act == "query":
+                    qres = reg.query(
+                        args.text,
+                        top_k=args.top_k,
+                        domain=args.domain or None,
+                        include_expired=bool(args.include_expired),
+                    )
+                    _print_utf8(json.dumps(qres.to_dict(), indent=2, ensure_ascii=False))
+                    return 0
+                if act == "ingest":
+                    rec = MBPackRecord(
+                        title=args.title,
+                        body=args.body,
+                        domain=args.domain,
+                        ttl_class=args.ttl_class,
+                        trust_score=args.trust_score,
+                        source_url=args.source_url,
+                    )
+                    rep = reg.ingest_records(args.pack_id, [rec])
+                    _print_utf8(json.dumps(rep, indent=2, ensure_ascii=False))
+                    return 0
+            finally:
+                reg.close()
+        except (ValueError, KeyError, FileNotFoundError, TypeError, OSError) as exc:
+            print(f"[ModelBank] Pack error: {exc}", file=sys.stderr)
             return 2
         return 0
 
