@@ -39,6 +39,8 @@ _BLOCKED_METADATA_IPS = (
     ipaddress.ip_address("fd00:ec2::254"),
 )
 _NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+# RFC 2544 benchmark range commonly used by local TUN/proxy fake-IP DNS resolvers (Clash/Surge/Mihomo/sing-box)
+_TUN_FAKEIP_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -85,6 +87,7 @@ def _extract_embedded_ips(
 def _check_ip_allowed(
     ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
     allow_private: bool,
+    allow_tun_fakeip: bool = False,
 ) -> None:
     """Reject link-local, cloud-metadata, unspecified, multicast, IPv6 transition wrappers, and (optionally) private/loopback IPs."""
     for target in _extract_embedded_ips(ip_obj):
@@ -95,6 +98,8 @@ def _check_ip_allowed(
             or target.is_multicast
         ):
             raise ValueError(f"Outbound URL target IP {ip_obj} is blocked (metadata/link-local/unspecified/multicast)")
+        if allow_tun_fakeip and isinstance(target, ipaddress.IPv4Address) and target in _TUN_FAKEIP_NET:
+            continue
         if not allow_private and (
             target.is_private
             or target.is_loopback
@@ -152,7 +157,14 @@ def validate_outbound_url(
                     resolved_ip = ipaddress.ip_address(ip_str)
                 except ValueError:
                     continue
-                _check_ip_allowed(resolved_ip, allow_private=allow_private)
+                is_public_fqdn = "." in host and not host.endswith(
+                    (".local", ".internal", ".localhost", ".lan", ".home", ".arpa")
+                )
+                _check_ip_allowed(
+                    resolved_ip,
+                    allow_private=allow_private,
+                    allow_tun_fakeip=is_public_fqdn,
+                )
 
     return raw
 
