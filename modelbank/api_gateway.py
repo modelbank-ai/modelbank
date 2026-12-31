@@ -63,9 +63,9 @@ def _is_usable_lan_ipv4(ip_str: str) -> bool:
 
 
 def detect_lan_ips() -> List[str]:
-    """Discover usable non-loopback IPv4 addresses on this machine using pure stdlib."""
+    """Discover usable non-loopback IPv4 addresses instantly without blocking on mDNS/DNS lookups."""
     found: List[str] = []
-    # 1. Default-route UDP probe (never sends packets; OS fills local route IP)
+    # 1. Default-route UDP probe (never sends packets; OS fills local route IP in <0.5 ms)
     for probe_target in (("192.0.2.1", 80), ("10.255.255.255", 1)):
         s = None
         try:
@@ -84,15 +84,28 @@ def detect_lan_ips() -> List[str]:
                 except OSError:
                     pass
 
-    # 2. Hostname resolution fallback
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET, type=socket.SOCK_STREAM):
-            ip = str(info[4][0])
-            if _is_usable_lan_ipv4(ip) and ip not in found:
-                found.append(ip)
-    except OSError:
-        pass
+    # 2. Fast local interface enumeration fallback (strictly no DNS/mDNS hostname resolution, which stalls 30s+ on macOS)
+    if not found and os.name != "nt":
+        for cmd in (["ip", "-4", "-o", "addr", "show"], ["ifconfig"]):
+            bin_p = shutil.which(cmd[0])
+            if not bin_p:
+                continue
+            try:
+                out = subprocess.run(
+                    [bin_p] + cmd[1:],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                ).stdout or ""
+                for m in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", out):
+                    ip = m.group(1)
+                    if _is_usable_lan_ipv4(ip) and ip not in found:
+                        found.append(ip)
+                if found:
+                    break
+            except Exception:
+                pass
 
     # Prefer RFC1918 private LAN addresses first
     private_ips = [ip for ip in found if ipaddress.IPv4Address(ip).is_private]
