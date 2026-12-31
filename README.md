@@ -185,7 +185,7 @@ ModelBank Engine, `.mbpack` v1.0 knowledge cartridges, `WebGuard-Global`, and `P
 | [**`maxhuangmax/Qwen4-35B-A3B-ApexRL-Max`**](https://huggingface.co/maxhuangmax/Qwen4-35B-A3B-ApexRL-Max) | ✅ live | 92.50% full AIME 2025 · 86.87% GPQA-Diamond · BF16 / FP8 / GGUF / Strata v3 |
 
 <p align="center">
-  <a href="https://huggingface.co/ModelBank"><img src="assets/modelbank_mb1_ultra_logo.png" alt="ModelBank-MB1-Ultra" width="560" /></a>
+  <a href="https://huggingface.co/ModelBank"><img src="assets/modelbank_mb1_ultra_logo.png" alt="Qwen4-35B-A3B-ModelBank" width="560" /></a>
 </p>
 
 ---

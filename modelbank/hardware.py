@@ -1,6 +1,6 @@
 """Zero-dependency Universal Hardware Profiler & Low-VRAM MoE Auto-Tuner for ModelBank Engine.
 
-Supports out-of-the-box hardware auto-detection and optimal `ModelBank-MB1-Ultra` (35B-total / 3B-active MoE)
+Supports out-of-the-box hardware auto-detection and optimal `Qwen4-35B-A3B-ModelBank` (35B-total / 3B-active MoE)
 deployment planning across:
   - Consumer Low-VRAM GPUs: 4 GB & 8 GB & 12 GB VRAM (NVIDIA CUDA / AMD ROCm & Vulkan) via MoE Expert-Offload
     (`-ot "\\.ffn_.*_exps\\.=CPU"` / layer-partial offload + Q8_0 KV cache + Flash Attention)
@@ -31,11 +31,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-# Canonical Hugging Face repositories for ModelBank-MB1-Ultra
-HF_REPO_BF16 = "ModelBank/ModelBank-MB1-Ultra"
-HF_REPO_FP8 = "ModelBank/ModelBank-MB1-Ultra-FP8"
-HF_REPO_GGUF = "ModelBank/ModelBank-MB1-Ultra-GGUF"
-HF_REPO_STRATA = "ModelBank/ModelBank-MB1-Ultra-Strata"
+# Canonical Hugging Face repositories for Qwen4-35B-A3B-ModelBank
+HF_REPO_BF16 = "ModelBank/Qwen4-35B-A3B-ModelBank"
+HF_REPO_FP8 = "ModelBank/Qwen4-35B-A3B-ModelBank-FP8"
+HF_REPO_GGUF = "ModelBank/Qwen4-35B-A3B-ModelBank-GGUF"
+HF_REPO_STRATA = "ModelBank/Qwen4-35B-A3B-ModelBank-Strata"
 
 # Recognized AMD Ryzen AI Max+ / Strix Halo unified-memory markers
 _AMD_UNIFIED_APU_RE = re.compile(
@@ -839,7 +839,7 @@ def _llama_base_cmd(
     if mmproj_path:
         argv.extend(["--mmproj", mmproj_path])
     argv.extend([
-        "--alias", "ModelBank-MB1-Ultra",
+        "--alias", "Qwen4-35B-A3B-ModelBank",
         "-ngl", str(ngl),
         "-c", str(ctx),
         "-t", str(threads),
@@ -948,7 +948,7 @@ def build_hardware_plan(
     model_path: str = "",
     mmproj_path: str = "",
 ) -> HardwarePlan:
-    """Compute the optimal ModelBank-MB1-Ultra deployment plan & all runnable tiers for the detected machine."""
+    """Compute the optimal Qwen4-35B-A3B-ModelBank deployment plan & all runnable tiers for the detected machine."""
     p = profile or detect_hardware()
     hw_class, headline, headline_zh = _classify_hardware(p)
     v = p.effective_vram_gb
@@ -964,7 +964,7 @@ def build_hardware_plan(
 
     # Build comprehensive tier catalog tailored to THIS machine's exact VRAM + RAM.
     # Note: GGUF disk_gb values (25.4 / 27.6 / 31.2 / 38.2 / 51.8 GB) reflect verified
-    # ModelBank-MB1-Ultra-GGUF quantized-PLE artifacts (q2_k..q6_k per_layer_token_embd).
+    # Qwen4-35B-A3B-ModelBank-GGUF quantized-PLE artifacts (q2_k..q6_k per_layer_token_embd).
     tiers: List[TierOption] = []
 
     # 1. 4 GB Ultra-Low-VRAM Turbo (or Pure CPU Sparse 3B Fallback when v < 3.5 GB)
@@ -987,7 +987,7 @@ def build_hardware_plan(
             engine="llama.cpp",
             accelerator="cpu" if is_cpu_fallback else acc,
             repo_id=HF_REPO_GGUF,
-            artifact="ModelBank-MB1-Ultra-UD-IQ2_XXS.gguf",
+            artifact="Qwen4-35B-A3B-ModelBank-UD-IQ2_XXS.gguf",
             disk_gb=25.4,
             min_vram_gb=0.0 if is_cpu_fallback else 3.5,
             min_ram_gb=16.0,
@@ -1050,7 +1050,7 @@ def build_hardware_plan(
             engine="strata",
             accelerator=acc,
             repo_id=HF_REPO_STRATA,
-            artifact="ModelBank-MB1-Ultra-Compact-v3.strata",
+            artifact="Qwen4-35B-A3B-ModelBank-Compact-v3.strata",
             disk_gb=15.3,
             min_vram_gb=4.0,
             min_ram_gb=16.0,
@@ -1077,7 +1077,7 @@ def build_hardware_plan(
             engine="llama.cpp",
             accelerator=acc if v >= 6.5 else "cpu",
             repo_id=HF_REPO_GGUF,
-            artifact="ModelBank-MB1-Ultra-UD-Q2_K_XL.gguf",
+            artifact="Qwen4-35B-A3B-ModelBank-UD-Q2_K_XL.gguf",
             disk_gb=27.6,
             min_vram_gb=6.5,
             min_ram_gb=16.0,
@@ -1115,7 +1115,7 @@ def build_hardware_plan(
             engine="llama.cpp",
             accelerator=acc if v >= 10.5 else "cpu",
             repo_id=HF_REPO_GGUF,
-            artifact="ModelBank-MB1-Ultra-UD-Q3_K_XL.gguf",
+            artifact="Qwen4-35B-A3B-ModelBank-UD-Q3_K_XL.gguf",
             disk_gb=31.2,
             min_vram_gb=10.5,
             min_ram_gb=24.0,
@@ -1169,7 +1169,7 @@ def build_hardware_plan(
             engine="llama.cpp",
             accelerator=acc if v >= 15.5 else "cpu",
             repo_id=HF_REPO_GGUF,
-            artifact="ModelBank-MB1-Ultra-UD-Q4_K_XL.gguf",
+            artifact="Qwen4-35B-A3B-ModelBank-UD-Q4_K_XL.gguf",
             disk_gb=38.2,
             min_vram_gb=16.0,
             min_ram_gb=44.0 if p.is_unified_memory else 32.0,
@@ -1207,7 +1207,7 @@ def build_hardware_plan(
             engine="llama.cpp",
             accelerator=acc if v >= 56.0 else "cpu",
             repo_id=HF_REPO_GGUF,
-            artifact="ModelBank-MB1-Ultra-Q6_K.gguf",
+            artifact="Qwen4-35B-A3B-ModelBank-Q6_K.gguf",
             disk_gb=51.8,
             min_vram_gb=58.0,
             min_ram_gb=64.0,
@@ -1260,7 +1260,7 @@ def build_hardware_plan(
                 "vllm", "serve", model_path or vllm_repo,
                 "--host", "127.0.0.1",
                 "--port", str(backend_port),
-                "--served-model-name", "ModelBank-MB1-Ultra",
+                "--served-model-name", "Qwen4-35B-A3B-ModelBank",
                 "--enable-prefix-caching",
                 "--enable-auto-tool-choice",
                 "--tool-call-parser", "qwen4",
@@ -1284,7 +1284,7 @@ def build_hardware_plan(
         tp_size = 8 if chips >= 8 else (4 if chips >= 4 else (2 if chips >= 2 else 1))
         # Single-chip W4A16 requires >=28 GiB HBM3e ON EACH CHIP (e.g. v6e-1 = 31.25 GiB);
         # 16 GiB/chip v5e-1 / v5e-2 / v5e-4 cannot hold 20 GB W4A16 on 1 chip -> incompatible (no OOM!).
-        w4_tpu_repo = "ModelBank/ModelBank-MB1-Ultra-W4A16-TPU"
+        w4_tpu_repo = "ModelBank/Qwen4-35B-A3B-ModelBank-W4A16-TPU"
         fit_tpu_single = (
             "optimal" if (hw_class == "tpu_single" and per_chip_tpu_hbm >= 28.0 and bool(model_path))
             else ("good" if per_chip_tpu_hbm >= 28.0 else "incompatible")
@@ -1312,7 +1312,7 @@ def build_hardware_plan(
                     "vllm", "serve", model_path or w4_tpu_repo,
                     "--host", "127.0.0.1",
                     "--port", str(backend_port),
-                    "--served-model-name", "ModelBank-MB1-Ultra",
+                    "--served-model-name", "Qwen4-35B-A3B-ModelBank",
                     "--max-model-len", "32768",
                     "--kv-cache-dtype", "fp8",
                     "--enable-prefix-caching",
@@ -1352,7 +1352,7 @@ def build_hardware_plan(
                     "vllm", "serve", model_path or pod_repo,
                     "--host", "127.0.0.1",
                     "--port", str(backend_port),
-                    "--served-model-name", "ModelBank-MB1-Ultra",
+                    "--served-model-name", "Qwen4-35B-A3B-ModelBank",
                     "--tensor-parallel-size", str(tp_size),
                     "--enable-expert-parallel",
                     "--kv-cache-dtype", "fp8",

@@ -784,7 +784,7 @@ class SpeculativePrefetcher:
 # 5. Multimodal Visual Self-Critique Helper
 # ----------------------------------------------------------------------
 class VisualCritiqueHelper:
-    """Multimodal render-inspect-refine payload builder for ModelBank-MB1-Ultra Vision.
+    """Multimodal render-inspect-refine payload builder for Qwen4-35B-A3B-ModelBank Vision.
 
     Feeds a rendered PNG/JPEG frame (from HTML/Three.js/WebGL2/SVG/Manim/OpenSCAD) back
     into the model's Vision encoder to self-critique composition, typography,

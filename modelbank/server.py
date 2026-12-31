@@ -2712,7 +2712,7 @@ class ModelBankServer:
             if result.note:
                 item["note"] = result.note
 
-            # Native single-model synthesis fallback via ModelBank-MB1-Ultra
+            # Native single-model synthesis fallback via Qwen4-35B-A3B-ModelBank
             can_synthesize = (
                 result.status == "fallback_native"
                 and (req_body.get("native_synthesize", True) is not False)
@@ -3119,7 +3119,7 @@ class ModelBankServer:
     ) -> None:
         """Write SSE chat.completion.chunk sequence (including tool_calls + modelbank_meta + [DONE])."""
         cid = str(payload.get("id") or f"chatcmpl-{int(time.time()*1000)}")
-        model = str(payload.get("model") or "ModelBank/ModelBank-MB1-Ultra")
+        model = str(payload.get("model") or "ModelBank/Qwen4-35B-A3B-ModelBank")
         created = int(payload.get("created") or time.time())
         ch0 = (payload.get("choices") or [{}])[0]
         msg = ch0.get("message") or {}

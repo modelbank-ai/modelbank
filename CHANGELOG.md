@@ -91,8 +91,8 @@ All notable changes to **ModelBank** (`ModelBank Engine` + `ModelBank Studio`) a
 - **Finite Canary Gate, Single-Probe `HALF_OPEN` & SSE Tool Calls (`modelbank/evolve_loop.py`, `modelbank/backend_pool.py`, `modelbank/omni_experts.py`, `modelbank/web_guard.py`, `modelbank/server.py`, `modelbank/ui.py`)**: Rejected `NaN`/`Inf` in LoRA Canary Gate with atomic generation counter, added identity-safe backend drain removal and single-probe `HALF_OPEN` gating across pool/experts/web gateway, emitted indexed `delta.tool_calls` SSE chunks with periodic drain, parsed HTTP JSON body once per request, and switched `DEFAULT_MODEL` JS injection in `ui.py` to `json.dumps()`.
 
 ### Documentation & Branding
-- Unified `ModelBank-MB1-Ultra` banner (`assets/modelbank_mb1_ultra_logo.png`) in Swiss Monochrome + Emerald styling matching the engine hero.
-- Updated `README.md` and `ACKNOWLEDGMENTS.md` to link live Hugging Face org hub (`https://huggingface.co/ModelBank`) and added a conservative 24–48 hour release window callout (Dec 30–31, 2026) for `ModelBank-MB1-Ultra` weights.
+- Unified `Qwen4-35B-A3B-ModelBank` banner (`assets/modelbank_mb1_ultra_logo.png`) in Swiss Monochrome + Emerald styling matching the engine hero.
+- Updated `README.md` and `ACKNOWLEDGMENTS.md` to link live Hugging Face org hub (`https://huggingface.co/ModelBank`) and added a conservative 24–48 hour release window callout (Dec 30–31, 2026) for `Qwen4-35B-A3B-ModelBank` weights.
 
 ## [1.0.0] - 2026-12-30
 

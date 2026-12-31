@@ -1478,7 +1478,7 @@ __MODELBANK_THEME_CSS__
                   <div class="composer-right">
                     <button id="model-effort-btn" type="button" class="model-effort-btn" title="Model & Reasoning Effort">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/></svg>
-                      <span id="active-model-label" class="model-effort-name">ModelBank-MB1-Ultra</span>
+                      <span id="active-model-label" class="model-effort-name">Qwen4-35B-A3B-ModelBank</span>
                       <span id="active-effort-label" class="model-effort-tier">High</span>
                     </button>
                     <button id="send-btn" type="button" class="send-circle-btn is-empty" title="Send" aria-label="Send">
@@ -1593,7 +1593,7 @@ __MODELBANK_THEME_CSS__
                     <span id="rt-status-pill" class="mb-badge mb-badge-slate" data-i18n="rt_idle">待机</span>
                     <span id="hw-device-summary" data-i18n="hw_detecting">正在探测硬件…</span>
                   </div>
-                  <div id="hw-headline" class="hw-hero-title">ModelBank-MB1-Ultra · Auto-Fit</div>
+                  <div id="hw-headline" class="hw-hero-title">Qwen4-35B-A3B-ModelBank · Auto-Fit</div>
                   <div id="hw-tip-line" class="hw-hero-tip"></div>
                 </div>
                 <div class="hw-hero-actions">
@@ -1617,7 +1617,7 @@ __MODELBANK_THEME_CSS__
                   <span data-i18n="custom_model_summary">使用本地模型文件 (.gguf / .strata) 启动</span>
                 </summary>
                 <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-                  <input id="rt-model-path-input" class="mb-input mb-input-mono" style="flex:1;min-width:240px;" type="text" data-i18n-ph="model_path_ph" placeholder="/path/to/ModelBank-MB1-Ultra-UD-Q4_K_XL.gguf" />
+                  <input id="rt-model-path-input" class="mb-input mb-input-mono" style="flex:1;min-width:240px;" type="text" data-i18n-ph="model_path_ph" placeholder="/path/to/Qwen4-35B-A3B-ModelBank-UD-Q4_K_XL.gguf" />
                   <button id="rt-launch-custom-btn" type="button" class="mb-btn mb-btn-primary" data-i18n="rt_launch_custom">启动该文件</button>
                 </div>
               </details>
@@ -2002,7 +2002,7 @@ __MODELBANK_THEME_CSS__
             </div>
           </div>
           <p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.65;" data-i18n="about_desc">
-            专为 ModelBank-MB1-Ultra 打造的跨平台桌面推理引擎：零依赖极速启动、4G/8G/12G 显卡与 Apple Silicon / Ryzen AI Max+ / Cloud TPU 全平台自适应、WebGuard 防投毒实时联网、以及 xhigh 隔离的热插拔技能卡带系统。
+            专为 Qwen4-35B-A3B-ModelBank 打造的跨平台桌面推理引擎：零依赖极速启动、4G/8G/12G 显卡与 Apple Silicon / Ryzen AI Max+ / Cloud TPU 全平台自适应、WebGuard 防投毒实时联网、以及 xhigh 隔离的热插拔技能卡带系统。
           </p>
           <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px;">
             <a href="https://modelbank.ai" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);">modelbank.ai</a>
@@ -2192,7 +2192,7 @@ __MODELBANK_THEME_CSS__
           rt_launch_btn: "一键启动最优档",
           rt_stop_btn: "停止引擎",
           custom_model_summary: "使用本地模型文件 (.gguf / .strata) 启动",
-          model_path_ph: "/path/to/ModelBank-MB1-Ultra-UD-Q4_K_XL.gguf",
+          model_path_ph: "/path/to/Qwen4-35B-A3B-ModelBank-UD-Q4_K_XL.gguf",
           rt_launch_custom: "启动该文件",
           lib_title: "技能与记忆",
           lib_sub: "热插拔专精技能卡带（xhigh 深度思考自动隔离）与本地永久知识胶囊。",
@@ -2248,7 +2248,7 @@ __MODELBANK_THEME_CSS__
           save_btn: "保存",
           add_btn: "添加",
           cancel_btn: "取消",
-          about_desc: "专为 ModelBank-MB1-Ultra 打造的跨平台桌面推理引擎：零依赖极速启动、4G/8G/12G 显卡与 Apple Silicon / Ryzen AI Max+ / Cloud TPU 全平台自适应、WebGuard 防投毒实时联网、以及 xhigh 隔离的热插拔技能卡带系统。",
+          about_desc: "专为 Qwen4-35B-A3B-ModelBank 打造的跨平台桌面推理引擎：零依赖极速启动、4G/8G/12G 显卡与 Apple Silicon / Ryzen AI Max+ / Cloud TPU 全平台自适应、WebGuard 防投毒实时联网、以及 xhigh 隔离的热插拔技能卡带系统。",
           skill_modal_title: "新增技能卡带",
           sk_name_lbl: "显示名称",
           skills_name_placeholder: "例如：Rust 系统编程专精",
@@ -2342,7 +2342,7 @@ __MODELBANK_THEME_CSS__
           rt_launch_btn: "Start Recommended",
           rt_stop_btn: "Stop Engine",
           custom_model_summary: "Launch with a local .gguf / .strata file",
-          model_path_ph: "/path/to/ModelBank-MB1-Ultra-UD-Q4_K_XL.gguf",
+          model_path_ph: "/path/to/Qwen4-35B-A3B-ModelBank-UD-Q4_K_XL.gguf",
           rt_launch_custom: "Launch File",
           lib_title: "Library",
           lib_sub: "Hot-swappable Skill Cartridges (xhigh isolated) and persistent local Knowledge Capsules.",
@@ -2398,7 +2398,7 @@ __MODELBANK_THEME_CSS__
           save_btn: "Save",
           add_btn: "Add",
           cancel_btn: "Cancel",
-          about_desc: "Cross-platform desktop serving engine built for ModelBank-MB1-Ultra: zero external dependencies, 4G/8G/12G GPU + Apple Silicon + Ryzen AI Max+ + Cloud TPU auto-tuner, anti-poison WebGuard search, and xhigh-isolated Skill Cartridges.",
+          about_desc: "Cross-platform desktop serving engine built for Qwen4-35B-A3B-ModelBank: zero external dependencies, 4G/8G/12G GPU + Apple Silicon + Ryzen AI Max+ + Cloud TPU auto-tuner, anti-poison WebGuard search, and xhigh-isolated Skill Cartridges.",
           skill_modal_title: "Install Skill Cartridge",
           sk_name_lbl: "Display Name",
           skills_name_placeholder: "e.g. Rust Systems Pro",
@@ -2490,7 +2490,7 @@ __MODELBANK_THEME_CSS__
       function shortModelLabel(id) {
         var s = String(id || DEFAULT_MODEL).trim();
         if (s.indexOf("/") !== -1) s = s.split("/").pop();
-        return s || "ModelBank-MB1-Ultra";
+        return s || "Qwen4-35B-A3B-ModelBank";
       }
 
       function getAdminKey() {
@@ -5010,13 +5010,13 @@ _TEMPLATE_TOKEN_RE = re.compile(
 
 
 def render_control_plane_html(
-    default_model: str = "ModelBank/ModelBank-MB1-Ultra",
+    default_model: str = "ModelBank/Qwen4-35B-A3B-ModelBank",
     version: str = "2.0.0",
 ) -> str:
     """Render the self-contained ModelBank Studio 2.0 HTML document safely in a single pass."""
     safe_css = re.sub(r"</style", r"<\\/style", load_theme_css(), flags=re.IGNORECASE)
     safe_model_json = (
-        json.dumps(str(default_model or "ModelBank/ModelBank-MB1-Ultra"), ensure_ascii=False)
+        json.dumps(str(default_model or "ModelBank/Qwen4-35B-A3B-ModelBank"), ensure_ascii=False)
         .replace("</", "<\\/")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")

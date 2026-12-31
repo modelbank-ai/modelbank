@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--backend-model",
         default=None,
-        help="Default model identifier (default: ModelBank/ModelBank-MB1-Ultra)",
+        help="Default model identifier (default: ModelBank/Qwen4-35B-A3B-ModelBank)",
     )
     p_serve.add_argument("--data-dir", default=None, help="Persistent NVMe SQLite data directory")
     p_serve.add_argument(
@@ -280,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     # modelbank run (1-command auto-hardware launcher for 4G/8G/12G, NVIDIA/AMD/AI-Max-395/495, Apple Silicon!)
     p_run = sub.add_parser(
         "run",
-        help="Auto-detect GPU/VRAM/Unified RAM (4G/8G/12G/AI Max+ 395/495/Apple M) and launch ModelBank-MB1-Ultra + Studio in one command",
+        help="Auto-detect GPU/VRAM/Unified RAM (4G/8G/12G/AI Max+ 395/495/Apple M) and launch Qwen4-35B-A3B-ModelBank + Studio in one command",
     )
     p_run.add_argument(
         "--tier",
