@@ -7096,9 +7096,12 @@ Accelerator type: v6e
 
         # 3. Default CrashProofWebGateway selects OmniZeroKeySearchProvider with zero API keys
         cfg = ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "omni_web_data"))
-        store = DiskEvolveStore(cfg.data_dir)
-        gw = CrashProofWebGateway(config=cfg, store=store)
-        self.assertIsInstance(gw.provider, OmniZeroKeySearchProvider)
+        store = DiskEvolveStore(str(self.tmp_path / "omni_web.db"))
+        try:
+            gw = CrashProofWebGateway(config=cfg, store=store)
+            self.assertIsInstance(gw.provider, OmniZeroKeySearchProvider)
+        finally:
+            store.close()
 
         # 4. Partial-outage resilience + RRF corroboration boost + total-outage error propagation
         class _FastProvider(BaseSearchProvider):
@@ -7210,17 +7213,20 @@ Accelerator type: v6e
         async def _run_probe() -> None:
             cfg = ModelBankConfig(host="127.0.0.1", port=0, data_dir=str(self.tmp_path / "cn_probe"))
             store = DiskEvolveStore(str(self.tmp_path / "cn_probe.db"))
-            gw = CrashProofWebGateway(config=cfg, store=store)
+            try:
+                gw = CrashProofWebGateway(config=cfg, store=store)
 
-            async def _fake_tcp(host: str, port: int, timeout_s: float) -> bool:
-                return host == "cn.bing.com"
+                async def _fake_tcp(host: str, port: int, timeout_s: float) -> bool:
+                    return host == "cn.bing.com"
 
-            with mock.patch.object(CrashProofWebGateway, "_tcp_probe", side_effect=_fake_tcp):
-                online = await gw.probe_startup_connectivity()
-            self.assertTrue(online)
-            self.assertEqual(gw.region_mode, "china_direct")
-            self.assertEqual(gw.provider.region_mode, "china_direct")
-            self.assertEqual(gw.get_metrics()["region_mode"], "china_direct")
+                with mock.patch.object(CrashProofWebGateway, "_tcp_probe", side_effect=_fake_tcp):
+                    online = await gw.probe_startup_connectivity()
+                self.assertTrue(online)
+                self.assertEqual(gw.region_mode, "china_direct")
+                self.assertEqual(gw.provider.region_mode, "china_direct")
+                self.assertEqual(gw.get_metrics()["region_mode"], "china_direct")
+            finally:
+                store.close()
 
             # Per-provider cooldown skips repeatedly failing provider on subsequent call
             calls = {"bad": 0, "good": 0}

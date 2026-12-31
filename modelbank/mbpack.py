@@ -2350,8 +2350,8 @@ class MBPackRegistry:
         cb_cooldown_s: float = 30.0,
         pack_expert: Optional[PackExpertONNXBridge] = None,
     ) -> None:
-        self.data_dir = Path(data_dir)
-        self.packs_dir = self.data_dir / "packs"
+        self.data_dir = Path(data_dir).resolve()
+        self.packs_dir = (self.data_dir / "packs").resolve()
         self.packs_dir.mkdir(parents=True, exist_ok=True)
         self.registry_path = self.packs_dir / "registry.json"
         self.cb_failure_threshold = max(1, int(cb_failure_threshold))
@@ -2709,7 +2709,7 @@ class MBPackRegistry:
                     raise KeyError(f"MBPack not mounted: {pid}")
                 pack_dir = handle.pack_dir
                 enabled = handle.enabled
-            if pack_dir.parent == self.packs_dir:
+            if pack_dir.resolve().parent == self.packs_dir.resolve():
                 next_gen = self.packs_dir / f"{pid}.gen_{now}_{secrets.token_hex(4)}.mbpack"
                 report = compact_mbpack(pack_dir, now_ts=now, drop_all_expired=drop_all_expired, out_dir=next_gen)
                 self.mount(next_gen, enabled=enabled, persist=True)
