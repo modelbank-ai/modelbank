@@ -9,7 +9,7 @@ Why this works (without impossible cross-architecture weight grafting):
   - Instead of hosting multiple 400B–671B specialist models at 20 tok/s, run ONE offline
     distillation pass with deterministic verification (AST / isolated Python execution /
     WebGuard anti-poison checks).
-  - The resulting `.mbpack` cartridge mounts onto a fast 3B-active core (Qwen4-35B-A3B-ModelBank)
+  - The resulting `.mbpack` cartridge mounts onto a fast 3B-active core (ModelBank-MB1-Ultra)
     with ZERO extra GPU VRAM and preserves full 3B-active token speed!
 
 Zero external dependencies (pure Python 3.9+ stdlib).

@@ -231,7 +231,7 @@ class MockLLMBackendServer:
                 resp_obj = {
                     "id": f"chatcmpl-{self.label}-{self.call_count}",
                     "object": "chat.completion",
-                    "model": payload.get("model", "ModelBank/Qwen4-35B-A3B-ModelBank"),
+                    "model": payload.get("model", "ModelBank/ModelBank-MB1-Ultra"),
                     "choices": [
                         {
                             "index": 0,
@@ -321,7 +321,7 @@ class TestModelBankEngine(unittest.TestCase):
             host, port = await server.start()
             try:
                 req_payload = {
-                    "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                    "model": "ModelBank/ModelBank-MB1-Ultra",
                     "temperature": 0.0,
                     "messages": [
                         {
@@ -420,7 +420,7 @@ class TestModelBankEngine(unittest.TestCase):
         reloaded_cfg = ModelBankConfig.load(cfg_path)
         self.assertEqual(reloaded_cfg.notification_mode, "silent_audited")
         self.assertEqual(reloaded_cfg.data_dir, cfg.data_dir)
-        self.assertEqual(reloaded_cfg.backend_model, "ModelBank/Qwen4-35B-A3B-ModelBank")
+        self.assertEqual(reloaded_cfg.backend_model, "ModelBank/ModelBank-MB1-Ultra")
 
         db_file = cfg.db_path
         store1 = DiskEvolveStore(db_file)
@@ -1149,7 +1149,7 @@ class TestModelBankEngine(unittest.TestCase):
                     return {
                         "id": f"chatcmpl-auto-{_n}",
                         "object": "chat.completion",
-                        "model": payload.get("model", "ModelBank/Qwen4-35B-A3B-ModelBank"),
+                        "model": payload.get("model", "ModelBank/ModelBank-MB1-Ultra"),
                         "choices": [
                             {
                                 "index": 0,
@@ -1169,7 +1169,7 @@ class TestModelBankEngine(unittest.TestCase):
                 return {
                     "id": f"chatcmpl-auto-{_n}",
                     "object": "chat.completion",
-                    "model": payload.get("model", "ModelBank/Qwen4-35B-A3B-ModelBank"),
+                    "model": payload.get("model", "ModelBank/ModelBank-MB1-Ultra"),
                     "choices": [
                         {
                             "index": 0,
@@ -1449,7 +1449,7 @@ class TestModelBankEngine(unittest.TestCase):
                     return {
                         "id": f"chatcmpl-sse-{_n}",
                         "object": "chat.completion",
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "choices": [
                             {
                                 "index": 0,
@@ -1464,7 +1464,7 @@ class TestModelBankEngine(unittest.TestCase):
                 return {
                     "id": f"chatcmpl-sse-{_n}",
                     "object": "chat.completion",
-                    "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                    "model": "ModelBank/ModelBank-MB1-Ultra",
                     "choices": [
                         {
                             "index": 0,
@@ -1489,7 +1489,7 @@ class TestModelBankEngine(unittest.TestCase):
             try:
                 body = json.dumps(
                     {
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "stream": True,
                         "messages": [{"role": "user", "content": "Stream test"}],
                     }
@@ -2529,7 +2529,7 @@ class TestModelBankEngine(unittest.TestCase):
                 return {
                     "id": "cmpl-xml-tools",
                     "object": "chat.completion",
-                    "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                    "model": "ModelBank/ModelBank-MB1-Ultra",
                     "choices": [
                         {
                             "index": 0,
@@ -4207,10 +4207,10 @@ class TestModelBankEngine(unittest.TestCase):
 
         async def _run() -> None:
             u1, url1 = await _make_upstream(["/models/local-mb1-ultra", "shared-alias"])
-            u2, url2 = await _make_upstream(["shared-alias", "ModelBank/Qwen4-35B-A3B-ModelBank"])
+            u2, url2 = await _make_upstream(["shared-alias", "ModelBank/ModelBank-MB1-Ultra"])
             cfg = ModelBankConfig(
                 backend_base_url=url1,
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 host="127.0.0.1",
                 port=0,
                 data_dir=str(self.tmp_path / "models_disc"),
@@ -4227,7 +4227,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(len(ids), len(set(ids)))
                 self.assertIn("/models/local-mb1-ultra", ids)
                 self.assertIn("shared-alias", ids)
-                self.assertIn("ModelBank/Qwen4-35B-A3B-ModelBank", ids)
+                self.assertIn("ModelBank/ModelBank-MB1-Ultra", ids)
                 for item in data["data"]:
                     self.assertEqual(item["object"], "model")
                     self.assertEqual(item["owned_by"], "modelbank")
@@ -4313,7 +4313,7 @@ class TestModelBankEngine(unittest.TestCase):
             up_port = int(u.sockets[0].getsockname()[1])
             cfg = ModelBankConfig(
                 backend_base_url=f"http://127.0.0.1:{up_port}",
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 host="127.0.0.1",
                 port=0,
                 data_dir=str(self.tmp_path / "res_404"),
@@ -5175,9 +5175,9 @@ class TestModelBankEngine(unittest.TestCase):
 
         # 1) Trailing-slash model resolution
         bn = BackendNode(node_id="n1", base_url="http://127.0.0.1:9999")
-        bn.discovered_models = ["/weights/Qwen4-35B-A3B-ModelBank/"]
-        resolved, over = bn.resolve_model_for_request("ModelBank/Qwen4-35B-A3B-ModelBank")
-        self.assertEqual(resolved, "/weights/Qwen4-35B-A3B-ModelBank/")
+        bn.discovered_models = ["/weights/ModelBank-MB1-Ultra/"]
+        resolved, over = bn.resolve_model_for_request("ModelBank/ModelBank-MB1-Ultra")
+        self.assertEqual(resolved, "/weights/ModelBank-MB1-Ultra/")
         self.assertTrue(over)
 
         async def _run() -> None:
@@ -5236,7 +5236,7 @@ class TestModelBankEngine(unittest.TestCase):
             up_port = up.sockets[0].getsockname()[1]
             cfg = ModelBankConfig(
                 backend_base_url=f"http://127.0.0.1:{up_port}",
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 host="127.0.0.1",
                 port=0,
                 data_dir=str(self.tmp_path / "c56"),
@@ -5259,7 +5259,7 @@ class TestModelBankEngine(unittest.TestCase):
                 st_v, rh_v, raw_v = await http_request_raw(
                     h, p, "POST", "/v1/chat/completions",
                     {
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "stream": True,
                         "bypass_cache": True,
                         "messages": [
@@ -5432,7 +5432,7 @@ class TestModelBankEngine(unittest.TestCase):
         plan_g4 = build_hardware_plan(prof_g4)
         self.assertEqual(plan_g4.hardware_class, "server_gpu")
         self.assertEqual(plan_g4.recommended_tier.tier_id, "vllm_server_flagship")
-        self.assertIn("ModelBank/Qwen4-35B-A3B-ModelBank", plan_g4.recommended_tier.command_argv)
+        self.assertIn("ModelBank/ModelBank-MB1-Ultra", plan_g4.recommended_tier.command_argv)
 
         prof_cpu = detect_hardware(
             override_os="Linux",
@@ -5788,7 +5788,7 @@ class TestModelBankEngine(unittest.TestCase):
                     await asyncio.sleep(0.15)
                     node = srv.backend_pool.get_node(srv._managed_node_id or "")
                     assert node is not None
-                    node.discovered_models = ["Qwen4-35B-A3B-ModelBank"]
+                    node.discovered_models = ["ModelBank-MB1-Ultra"]
 
                     st2, _, _ = await http_request_json(
                         h, p, "POST", "/v1/modelbank/runtime/start",
@@ -5798,7 +5798,7 @@ class TestModelBankEngine(unittest.TestCase):
                     self.assertEqual(st2, 200)
                     node_after = srv.backend_pool.get_node(srv._managed_node_id or "")
                     self.assertIs(node_after, node)
-                    self.assertEqual(node_after.discovered_models, ["Qwen4-35B-A3B-ModelBank"])
+                    self.assertEqual(node_after.discovered_models, ["ModelBank-MB1-Ultra"])
 
                     # Unauthenticated status redacts command & logs_tail; authenticated status redacts hf_ token in logs
                     _, _, unauth_st = await http_request_json(h, p, "GET", "/v1/modelbank/runtime/status")
@@ -5986,7 +5986,7 @@ class TestModelBankEngine(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 data_dir=str(self.tmp_path / "c67_data"),
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 backend_type="vllm",
                 admin_api_key="sk-admin-67",
                 collaboration_mode="off",
@@ -6080,7 +6080,7 @@ class TestModelBankEngine(unittest.TestCase):
                 st_c1, hdr_c1, b_c1 = await http_request_json(
                     h, p, "POST", "/v1/chat/completions",
                     {
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "effort": "high",
                         "temperature": 0.0,
                         "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
@@ -6096,7 +6096,7 @@ class TestModelBankEngine(unittest.TestCase):
                 st_c2, hdr_c2, b_c2 = await http_request_json(
                     h, p, "POST", "/v1/chat/completions",
                     {
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "effort": "xhigh",
                         "temperature": 0.0,
                         "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
@@ -6106,7 +6106,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(hdr_c2.get("x-modelbank-skill-cartridge"), "xhigh_isolated")
                 self.assertFalse(b_c2["modelbank_meta"]["skill_cartridge"]["active"])
                 self.assertTrue(b_c2["modelbank_meta"]["skill_cartridge"]["xhigh_isolated"])
-                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/Qwen4-35B-A3B-ModelBank")
+                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
                 self.assertFalse(any("[SHADER_CARTRIDGE_ACTIVE]" in str(m.get("content") or "") for m in seen_payloads[-1]["messages"]))
 
                 # Verify per-cartridge xhigh_bypassed counter actually incremented live!
@@ -6125,7 +6125,7 @@ class TestModelBankEngine(unittest.TestCase):
                 st_c3, hdr_c3, _ = await http_request_json(
                     h, p, "POST", "/v1/chat/completions",
                     {
-                        "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                        "model": "ModelBank/ModelBank-MB1-Ultra",
                         "effort": "high",
                         "temperature": 0.0,
                         "messages": [{"role": "user", "content": "Build a GLSL WebGL crystal"}],
@@ -6134,7 +6134,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(st_c3, 200)
                 self.assertEqual(len(seen_payloads), calls_before + 1)
                 self.assertEqual(hdr_c3.get("x-modelbank-skill-cartridge"), "none")
-                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/Qwen4-35B-A3B-ModelBank")
+                self.assertEqual(seen_payloads[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
 
                 # 7) DELETE /v1/modelbank/skills/<id> removes cleanly + /v1/modelbank/status exposes skills summary
                 st_del, _, b_del = await http_request_json(
@@ -6192,7 +6192,7 @@ class TestModelBankEngine(unittest.TestCase):
                 data_dir=str(self.tmp_path / "c67_fb"),
                 backend_base_url=f"http://127.0.0.1:{up_port}",
                 backend_type="vllm",
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 collaboration_mode="off",
                 auto_detect_network=False,
             )
@@ -6351,7 +6351,7 @@ class TestModelBankEngine(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 data_dir=str(self.tmp_path / "c69_srv"),
-                backend_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+                backend_model="ModelBank/ModelBank-MB1-Ultra",
                 backend_type="vllm",
                 collaboration_mode="multi_expert",
                 auto_detect_network=False,
@@ -6385,7 +6385,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(st_a, 200)
                 self.assertEqual(hdr_a.get("x-modelbank-skill-cartridge"), "xhigh_isolated")
                 self.assertFalse(b_a["modelbank_meta"]["skill_cartridge"]["active"])
-                self.assertEqual(seen_req[-1]["model"], "ModelBank/Qwen4-35B-A3B-ModelBank")
+                self.assertEqual(seen_req[-1]["model"], "ModelBank/ModelBank-MB1-Ultra")
                 self.assertNotIn("lora", seen_req[-1])
                 self.assertEqual(seen_req[-1]["chat_template_kwargs"]["reasoning_effort"], "xhigh")
 
@@ -6421,7 +6421,7 @@ class TestModelBankEngine(unittest.TestCase):
                 self.assertEqual(hdr_b.get("x-modelbank-skill-cartridge"), "code-lora")
                 self.assertGreaterEqual(len(seen_req), 2)
                 self.assertEqual(seen_req[0]["model"], "mb1-code-lora")
-                self.assertEqual(seen_req[1]["model"], "ModelBank/Qwen4-35B-A3B-ModelBank")
+                self.assertEqual(seen_req[1]["model"], "ModelBank/ModelBank-MB1-Ultra")
 
                 # C) SSE stream=True with collaboration_mode="multi_expert" includes X-ModelBank-Skill-Cartridge header!
                 st_sse, hdr_sse, raw_sse = await http_request_raw(
@@ -6577,7 +6577,7 @@ Accelerator type: v6e
         self.assertEqual(plan_single.hardware_class, "tpu_single")
         self.assertEqual(plan_single.recommended_tier.tier_id, "tpu_v6e_single")
         self.assertLessEqual(plan_single.recommended_tier.disk_gb, 24.0)
-        self.assertNotIn("Qwen4-35B-A3B-ModelBank-FP8", " ".join(plan_single.recommended_tier.command_argv))
+        self.assertNotIn("ModelBank-MB1-Ultra-FP8", " ".join(plan_single.recommended_tier.command_argv))
         self.assertEqual(plan_single.recommended_tier.env_vars.get("PJRT_DEVICE"), "TPU")
         self.assertNotIn("/tmp/", plan_single.recommended_tier.env_vars.get("JAX_COMPILATION_CACHE_DIR", ""))
 
@@ -6643,7 +6643,7 @@ Accelerator type: v6e
         plan_pod = build_hardware_plan(prof_pod)
         self.assertEqual(plan_pod.hardware_class, "tpu_pod")
         self.assertEqual(plan_pod.recommended_tier.tier_id, "tpu_pod_vllm")
-        self.assertIn("Qwen4-35B-A3B-ModelBank-FP8", " ".join(plan_pod.recommended_tier.command_argv))
+        self.assertIn("ModelBank-MB1-Ultra-FP8", " ".join(plan_pod.recommended_tier.command_argv))
         self.assertIn("--enable-expert-parallel", plan_pod.recommended_tier.command_argv)
         self.assertIn("--tensor-parallel-size", plan_pod.recommended_tier.command_argv)
 
@@ -6763,7 +6763,7 @@ Accelerator type: v6e
         # 2) Translator unit parity: Anthropic tool_use/tool_result/thinking & OpenAI Responses function_call
         anth_req = anthropic_to_openai_request(
             {
-                "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                "model": "ModelBank/ModelBank-MB1-Ultra",
                 "system": [{"type": "text", "text": "Be precise."}],
                 "thinking": {"type": "enabled", "budget_tokens": 20000},
                 "tools": [{"name": "run_sql", "description": "Run query", "input_schema": {"type": "object"}}],
@@ -6773,7 +6773,7 @@ Accelerator type: v6e
                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "1"}]},
                 ],
             },
-            default_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+            default_model="ModelBank/ModelBank-MB1-Ultra",
         )
         self.assertEqual(anth_req["messages"][0]["role"], "system")
         self.assertEqual(anth_req["chat_template_kwargs"]["reasoning_effort"], "xhigh")
@@ -6782,7 +6782,7 @@ Accelerator type: v6e
 
         oai_mock = {
             "id": "chatcmpl-t71",
-            "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+            "model": "ModelBank/ModelBank-MB1-Ultra",
             "choices": [{
                 "index": 0,
                 "message": {
@@ -6795,22 +6795,22 @@ Accelerator type: v6e
             }],
             "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
         }
-        anth_out = openai_to_anthropic_response(oai_mock, "ModelBank/Qwen4-35B-A3B-ModelBank")
+        anth_out = openai_to_anthropic_response(oai_mock, "ModelBank/ModelBank-MB1-Ultra")
         self.assertEqual(anth_out["stop_reason"], "tool_use")
         self.assertEqual([b["type"] for b in anth_out["content"]], ["thinking", "text", "tool_use"])
 
         resp_req = responses_to_openai_request(
             {
-                "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+                "model": "ModelBank/ModelBank-MB1-Ultra",
                 "instructions": "Code cleanly.",
                 "reasoning": {"effort": "high"},
                 "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello Codex"}]}],
             },
-            default_model="ModelBank/Qwen4-35B-A3B-ModelBank",
+            default_model="ModelBank/ModelBank-MB1-Ultra",
         )
         self.assertEqual(resp_req["messages"][0]["role"], "system")
         self.assertEqual(resp_req["reasoning_effort"], "high")
-        resp_out = openai_to_responses_response(oai_mock, "ModelBank/Qwen4-35B-A3B-ModelBank")
+        resp_out = openai_to_responses_response(oai_mock, "ModelBank/ModelBank-MB1-Ultra")
         self.assertEqual(resp_out["object"], "response")
         self.assertEqual(resp_out["output_text"], "Result is 1.")
         self.assertEqual(resp_out["usage"]["total_tokens"], 19)
@@ -6850,7 +6850,7 @@ Accelerator type: v6e
             return {
                 "id": "chatcmpl-live71",
                 "object": "chat.completion",
-                "model": payload.get("model") or "ModelBank/Qwen4-35B-A3B-ModelBank",
+                "model": payload.get("model") or "ModelBank/ModelBank-MB1-Ultra",
                 "choices": [{
                     "index": 0,
                     "message": {
@@ -6911,7 +6911,7 @@ Accelerator type: v6e
                 # Test /v1/messages & /v1/responses sync on main port
                 st_m, _, d_m = await http_request_json(
                     h, p, "POST", "/v1/messages",
-                    {"model": "ModelBank/Qwen4-35B-A3B-ModelBank", "max_tokens": 64, "messages": [{"role": "user", "content": "ping"}]},
+                    {"model": "ModelBank/ModelBank-MB1-Ultra", "max_tokens": 64, "messages": [{"role": "user", "content": "ping"}]},
                 )
                 self.assertEqual(st_m, 200)
                 self.assertEqual(d_m["type"], "message")
@@ -6919,7 +6919,7 @@ Accelerator type: v6e
 
                 st_r, _, d_r = await http_request_json(
                     h, p, "POST", "/v1/responses",
-                    {"model": "ModelBank/Qwen4-35B-A3B-ModelBank", "input": "ping"},
+                    {"model": "ModelBank/ModelBank-MB1-Ultra", "input": "ping"},
                 )
                 self.assertEqual(st_r, 200)
                 self.assertEqual(d_r["object"], "response")

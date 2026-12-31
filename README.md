@@ -136,7 +136,7 @@ The **External API Server** runs on a dedicated listener (admin routes return `4
 
 ```bash
 curl -s http://127.0.0.1:8088/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "ModelBank/Qwen4-35B-A3B-ModelBank",
+  "model": "ModelBank/ModelBank-MB1-Ultra",
   "modelbank_options": {"collaboration_mode": "multi_expert"},
   "messages": [{"role": "user", "content": "Prove whether every prime p > 3 satisfies p^2 ≡ 1 (mod 24)."}]
 }'
@@ -177,7 +177,7 @@ ModelBank Engine, `.mbpack` v1.0 knowledge cartridges, `WebGuard-Global`, and `P
 
 | Artifact | Status | What it is |
 | --- | --- | --- |
-| [**`ModelBank/Qwen4-35B-A3B-ModelBank`**](https://huggingface.co/ModelBank) | ⏳ final verification | Tuned 35B-total / 3B-active MoE core (`KL=0.0` sparse-STE merge, `160.3 tok/s`, 201 languages) in BF16 · 2D FP8 · Dynamic GGUF · Strata v3 |
+| [**`ModelBank/ModelBank-MB1-Ultra`**](https://huggingface.co/ModelBank) | ⏳ final verification | Tuned 35B-total / 3B-active MoE core (`KL=0.0` sparse-STE merge, `160.3 tok/s`, 201 languages) in BF16 · 2D FP8 · Dynamic GGUF · Strata v3 |
 | **`ModelBank/ModelBank-WebGuard-Global`** | 🔜 staged for release | 140.5M / 42.2M active **1,833-language** firewall, web & effort router (`8.75 ms` CPU ONNX, `99.64%` indirect RAG shield, `100.0%` 55-lang benign) |
 | **`ModelBank/ModelBank-WebGuard-Nano`** | 🔜 staged for release | 49.83M ultra-light 10-language prompt-injection guard, web trigger & effort router (Pure JAX 0→1) |
 | **`ModelBank/ModelBank-PackExpert-Global`** | 🔜 staged for release | 1,833-language 4-head `.mbpack` curator (`admit`, 6-tier `ttl_tier`, 8-domain `domain_shard`) & Zero-VectorDB cross-encoder reranker |
@@ -185,7 +185,7 @@ ModelBank Engine, `.mbpack` v1.0 knowledge cartridges, `WebGuard-Global`, and `P
 | [**`maxhuangmax/Qwen4-35B-A3B-ApexRL-Max`**](https://huggingface.co/maxhuangmax/Qwen4-35B-A3B-ApexRL-Max) | ✅ live | 92.50% full AIME 2025 · 86.87% GPQA-Diamond · BF16 / FP8 / GGUF / Strata v3 |
 
 <p align="center">
-  <a href="https://huggingface.co/ModelBank"><img src="assets/modelbank_mb1_ultra_logo.png" alt="Qwen4-35B-A3B-ModelBank" width="560" /></a>
+  <a href="https://huggingface.co/ModelBank"><img src="assets/modelbank_mb1_ultra_logo.png" alt="ModelBank-MB1-Ultra" width="560" /></a>
 </p>
 
 ---
@@ -198,7 +198,7 @@ pip install -e . --no-deps
 
 modelbank serve --host 0.0.0.0 --port 8088 \
   --backend http://127.0.0.1:8000 --backend-type strata \
-  --backend-model ModelBank/Qwen4-35B-A3B-ModelBank \
+  --backend-model ModelBank/ModelBank-MB1-Ultra \
   --data-dir ./modelbank_data --ramdisk-dir /dev/shm/modelbank_hot_cache --mode silent_audited
 ```
 
@@ -209,7 +209,7 @@ docker build -t modelbank:2.0.0 .
 docker run -d --name modelbank -p 8088:8088 --shm-size=1g \
   -v $(pwd)/modelbank_data:/data \
   -e MODELBANK_BACKEND_URL=http://host.docker.internal:8000 \
-  -e MODELBANK_MODEL=ModelBank/Qwen4-35B-A3B-ModelBank \
+  -e MODELBANK_MODEL=ModelBank/ModelBank-MB1-Ultra \
   -e MODELBANK_ADMIN_API_KEY=change-me-in-production \
   modelbank:2.0.0
 ```

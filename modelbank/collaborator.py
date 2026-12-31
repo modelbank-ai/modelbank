@@ -1,6 +1,6 @@
 """Test-Time Multi-Expert Collaboration Engine for ModelBank (3B-Active Core).
 
-Turns a single fast 3B-active MoE inference core (e.g. Qwen4-35B-A3B-ModelBank)
+Turns a single fast 3B-active MoE inference core (e.g. ModelBank-MB1-Ultra)
 into a collaborative team of specialist experts at test time:
 
   1. Task Profile Classification (`classify_task_profile`):

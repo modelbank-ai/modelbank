@@ -1,9 +1,9 @@
-"""All-in-One Omni-Expert Coordinator for ModelBank & Qwen4-35B-A3B-ModelBank.
+"""All-in-One Omni-Expert Coordinator for ModelBank & ModelBank-MB1-Ultra.
 
 Unifies heterogeneous specialist experts (image generation, video synthesis,
 speech/ASR/TTS, 3D/code execution, visual critique) behind ONE crash-proof,
 disk-cached, circuit-broken registry orchestrated by the 3B-active
-Qwen4-35B-A3B-ModelBank conductor.
+ModelBank-MB1-Ultra conductor.
 
 Key guarantees:
   1. Zero-dependency pure Python 3.9+ stdlib (`asyncio` + `urllib`).
@@ -394,7 +394,7 @@ class OmniExpertCoordinator:
                 rt._half_open_probe_active = False
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        """Expose active specialist experts as clean tool schemas for the Qwen4-35B-A3B-ModelBank conductor."""
+        """Expose active specialist experts as clean tool schemas for the ModelBank-MB1-Ultra conductor."""
         schemas: List[Dict[str, Any]] = []
         for rt in self._experts.values():
             if not rt.spec.enabled:

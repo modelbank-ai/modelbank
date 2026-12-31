@@ -9,7 +9,7 @@
 
 ## 1. Vision & Why `.mbpack` Exists / 设计初衷
 
-A fast **3B-active MoE core** (such as `Qwen4-35B-A3B-ModelBank`, 35B total / 3B active) can run locally on consumer hardware (4 GB–24 GB VRAM or Unified RAM) at 50–160+ tok/s. Frontier 500B+ models win largely through memorized encyclopedic facts and domain coverage—both of which become stale after pretraining cutoff and waste massive VRAM.
+A fast **3B-active MoE core** (such as `ModelBank-MB1-Ultra`, 35B total / 3B active) can run locally on consumer hardware (4 GB–24 GB VRAM or Unified RAM) at 50–160+ tok/s. Frontier 500B+ models win largely through memorized encyclopedic facts and domain coverage—both of which become stale after pretraining cutoff and waste massive VRAM.
 
 `.mbpack` separates **reasoning weights (3B active in VRAM)** from **hot-pluggable, time-aware, cryptographically verified knowledge & skills (on NVMe / cluster shards)**:
 

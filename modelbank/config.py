@@ -203,7 +203,7 @@ class ModelBankConfig:
 
     backend_base_url: str = "http://127.0.0.1:8000"
     backend_type: str = "custom"
-    backend_model: str = "ModelBank/Qwen4-35B-A3B-ModelBank"
+    backend_model: str = "ModelBank/ModelBank-MB1-Ultra"
     backend_api_key: str = ""
     backend_timeout_s: float = 300.0
     backend_max_retries: int = 1
