@@ -6,13 +6,16 @@ import asyncio
 import html
 import ipaddress
 import json
+import math
+import os
+import pathlib
 import re
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import ModelBankConfig, make_safe_urllib_opener, validate_outbound_url
 from .storage import DiskEvolveStore, tokenize_multilingual
@@ -45,9 +48,36 @@ def _strip_html_tags(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", " ", text or "")).strip()
 
 
-def _canonicalize_url(url: str) -> str:
-    """Normalize URLs for cross-source RRF deduplication (strip tracking query params & trailing slash)."""
+def _unwrap_redirect_url(url: str) -> str:
+    """Safely unwrap publisher URLs hidden in RSS redirectors (e.g. bing.com/news/apiclick.aspx?url=...) without network I/O."""
     raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(raw)
+        host = (p.hostname or "").lower()
+        if host.endswith("bing.com") and "apiclick.aspx" in (p.path or "").lower():
+            qs = urllib.parse.parse_qs(p.query)
+            cand_list = qs.get("url") or qs.get("r") or []
+            if cand_list:
+                cand = urllib.parse.unquote(cand_list[0]).strip()
+                cp = urllib.parse.urlsplit(cand)
+                if cp.scheme.lower() in ("http", "https") and cp.hostname:
+                    try:
+                        ip = ipaddress.ip_address(cp.hostname)
+                        if not ip.is_global:
+                            return raw
+                    except ValueError:
+                        pass
+                    return cand
+    except Exception:
+        pass
+    return raw
+
+
+def _canonicalize_url(url: str) -> str:
+    """Normalize URLs for cross-source RRF deduplication (unwrap redirects, strip tracking params & trailing slash)."""
+    raw = _unwrap_redirect_url(url)
     if not raw:
         return ""
     try:
@@ -63,6 +93,10 @@ def _canonicalize_url(url: str) -> str:
         )
     except Exception:
         return raw.rstrip("/").lower()
+
+
+def _title_tokens(title: str) -> set:
+    return {t for t in tokenize_multilingual(title or "") if len(t) >= 2}
 
 
 # ----------------------------------------------------------------------
@@ -309,6 +343,11 @@ class AntiPoisonSanitizer:
         "github.com": 0.88,
         "raw.githubusercontent.com": 0.82,
         "huggingface.co": 0.88,
+        "hf-mirror.com": 0.86,
+        "modelscope.cn": 0.88,
+        "gitee.com": 0.84,
+        "baike.baidu.com": 0.82,
+        "gov.cn": 0.95,
         "pytorch.org": 0.91,
         "kernel.org": 0.93,
         "gnu.org": 0.92,
@@ -449,19 +488,27 @@ class AntiPoisonSanitizer:
 
         return round(max(0.05, min(1.0, score)), 4)
 
+    def __init__(
+        self,
+        neural_guard: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        neural_inject_threshold: float = 0.65,
+    ) -> None:
+        self.neural_guard = neural_guard
+        self.neural_inject_threshold = float(neural_inject_threshold)
+
     def _is_severe_poison(self, reasons: Sequence[str]) -> bool:
         severe_tags = {tag for tag, _, sev in self._POISON_PATTERNS if sev}
-        return any(r in severe_tags for r in reasons)
+        return any((r in severe_tags or r == "neural_webguard_injection") for r in reasons)
 
     def cross_verify_snippets(
         self, snippets: Sequence[SearchSnippet]
     ) -> Tuple[List[SearchSnippet], List[str], List[str]]:
-        """Sanitize, score, discard poisoned low-trust snippets, and detect contradictions."""
+        """Sanitize, score, neural-gate (if WebGuard ONNX active), discard poisoned snippets, and detect contradictions."""
         cleaned_list: List[SearchSnippet] = []
         dropped_reasons: List[str] = []
 
         for snip in snippets:
-            raw_url = (snip.url or "").strip()
+            raw_url = _unwrap_redirect_url(snip.url or "")
             try:
                 parsed_scheme = (urllib.parse.urlparse(raw_url).scheme or "").lower()
             except Exception:
@@ -475,7 +522,21 @@ class AntiPoisonSanitizer:
             c_body, p_b, r_b = self.sanitize_text(snip.content)
             reasons = list(dict.fromkeys(r_t + r_b))
             poisoned = p_t or p_b
-            trust = self.domain_trust_score(snip.url)
+
+            # Optional 1,833-language ModelBank-WebGuard ONNX neural gate BEFORE caching!
+            if self.neural_guard is not None:
+                try:
+                    ng = self.neural_guard(f"{c_title}\n{c_body}".strip())
+                    if isinstance(ng, dict):
+                        inj_p = float(ng.get("inject_prob", 0.0))
+                        if (ng.get("is_safe") is False) or (inj_p >= self.neural_inject_threshold):
+                            poisoned = True
+                            if "neural_webguard_injection" not in reasons:
+                                reasons.append("neural_webguard_injection")
+                except Exception:
+                    pass
+
+            trust = self.domain_trust_score(raw_url)
 
             if poisoned:
                 severe = self._is_severe_poison(reasons)
@@ -483,19 +544,19 @@ class AntiPoisonSanitizer:
                     trust = round(trust * 0.22, 4)
                     if trust < 0.35 or len(c_body.replace("[NEUTRALIZED]", "").strip()) < 12:
                         dropped_reasons.append(
-                            f"dropped:{snip.url or 'unknown'}:{','.join(reasons)}"
+                            f"dropped:{raw_url or 'unknown'}:{','.join(reasons)}"
                         )
                         continue
                 else:
                     trust = round(trust * 0.65, 4)
                     dropped_reasons.append(
-                        f"sanitized:{snip.url or 'unknown'}:{','.join(reasons)}"
+                        f"sanitized:{raw_url or 'unknown'}:{','.join(reasons)}"
                     )
 
             cleaned_list.append(
                 SearchSnippet(
                     title=c_title,
-                    url=snip.url,
+                    url=raw_url,
                     content=c_body,
                     trust_score=trust,
                     poison_detected=poisoned,
@@ -703,7 +764,7 @@ class BingRSSProvider(BaseSearchProvider):
         out: List[SearchSnippet] = []
         for item in root.findall(".//item")[:max_results]:
             title = _strip_html_tags(_el_text(item, "title"))
-            link = _el_text(item, "link").strip()
+            link = _unwrap_redirect_url(_el_text(item, "link").strip())
             desc = _strip_html_tags(_el_text(item, "description"))
             pub = _el_text(item, "pubDate").strip()
             body = f"[{pub}] {desc}".strip() if pub else desc
@@ -1100,14 +1161,248 @@ _OMNI_SCIENCE_RE = re.compile(
 )
 
 
+class CNBingRSSProvider(BaseSearchProvider):
+    """Zero-API-key Mainland-China-direct Bing Search public RSS provider (no VPN required)."""
+
+    def __init__(
+        self,
+        timeout_s: float = 3.0,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        qs = urllib.parse.urlencode({"format": "rss", "q": query})
+        url = f"https://cn.bing.com/search?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "ModelBank/2.1 (+https://modelbank.ai)",
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            },
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"CNBingRSS HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            if len(raw) > self.max_resp_bytes:
+                raise ValueError("CNBingRSS response too large")
+        return BingRSSProvider.parse_rss(raw, max_results=max_results)
+
+    async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class BaiduBaikeAPIProvider(BaseSearchProvider):
+    """Zero-API-key Mainland-China-direct Baidu Baike public lemma summary API."""
+
+    def __init__(
+        self,
+        timeout_s: float = 2.8,
+        max_resp_bytes: int = _MAX_WEB_RESP_BYTES,
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.max_resp_bytes = max(1024, int(max_resp_bytes))
+
+    @staticmethod
+    def extract_lemma_key(query: str) -> str:
+        """Extract concise encyclopedia entity term from a natural-language query."""
+        q = re.sub(r"[？?！!。，,：:、\s]+", " ", (query or "").strip())
+        q = re.sub(
+            r"^(?:什么是|请问|帮我查一下|介绍一下|解释一下|查一下|what is|who is|explain)\s*",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        )
+        q = re.sub(r"(?:是什么|是什么意思|最新进展|原理|介绍|定义)$", "", q).strip()
+        parts = [p for p in q.split() if p]
+        if not parts:
+            return (query or "").strip()[:32]
+        return parts[0][:32]
+
+    @staticmethod
+    def parse_json(payload: Dict[str, Any]) -> List[SearchSnippet]:
+        if not isinstance(payload, dict) or not payload.get("title"):
+            return []
+        title = str(payload.get("title") or "").strip()
+        desc = str(payload.get("desc") or "").strip()
+        abstract = str(payload.get("abstract") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        if url.startswith("http://baike.baidu.com/"):
+            url = "https://" + url[len("http://") :]
+        body = f"{desc}：{abstract}" if (desc and abstract) else (abstract or desc)
+        if not title or not url or not body:
+            return []
+        return [SearchSnippet(title=f"{title} — 百度百科", url=url, content=body[:480])]
+
+    def _fetch_sync(self, query: str, max_results: int) -> List[SearchSnippet]:
+        lemma = self.extract_lemma_key(query)
+        if not lemma:
+            return []
+        qs = urllib.parse.urlencode(
+            {"scope": "103", "format": "json", "appid": "379020", "bk_key": lemma}
+        )
+        url = f"https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?{qs}"
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "ModelBank/2.1 (+https://modelbank.ai)", "Accept": "application/json"}
+        )
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"BaiduBaike HTTP {resp.status}")
+            raw = resp.read(self.max_resp_bytes + 1)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        return self.parse_json(payload)[:max_results]
+
+    async def search(self, query: str, max_results: int = 2) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results)
+
+
+class WebGuardNeuralClassifier:
+    """Optional zero-mandatory-dep ONNX bridge for ModelBank-WebGuard-Global (1,833 langs) & WebGuard-Nano.
+
+    Auto-discovers local ONNX weights (`MODELBANK_WEBGUARD_DIR` or `~/.modelbank/models/webguard`).
+    If `onnxruntime` / tokenizer / weights are absent, stays cleanly inactive (`available=False`) so
+    ModelBank remains 100% zero-dependency out of the box.
+    """
+
+    _EFFORT_LABELS = ("off", "low", "high", "xhigh")
+
+    def __init__(self, model_dir: Optional[str] = None) -> None:
+        self.model_dir: Optional[pathlib.Path] = self._resolve_dir(model_dir)
+        self._session: Any = None
+        self._tokenizer: Any = None
+        self._load_attempted: bool = False
+        self._available: bool = False
+        self._max_len: int = 512
+        self._stride: int = 384
+
+    @staticmethod
+    def _resolve_dir(explicit: Optional[str]) -> Optional[pathlib.Path]:
+        cands = []
+        if explicit:
+            cands.append(pathlib.Path(explicit).expanduser())
+        env_dir = os.environ.get("MODELBANK_WEBGUARD_DIR", "").strip()
+        if env_dir:
+            cands.append(pathlib.Path(env_dir).expanduser())
+        cands.append(pathlib.Path.home() / ".modelbank" / "models" / "webguard")
+        for p in cands:
+            if p.is_dir() and ((p / "model_int8.onnx").is_file() or (p / "model.onnx").is_file()):
+                return p
+        return None
+
+    @property
+    def available(self) -> bool:
+        if not self._load_attempted:
+            self._lazy_load()
+        return self._available
+
+    def _lazy_load(self) -> None:
+        self._load_attempted = True
+        if self.model_dir is None:
+            return
+        try:
+            import numpy as np  # noqa: F401
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+
+            onnx_path = (
+                self.model_dir / "model_int8.onnx"
+                if (self.model_dir / "model_int8.onnx").is_file()
+                else self.model_dir / "model.onnx"
+            )
+            tok_path = self.model_dir / "tokenizer.json"
+            if not onnx_path.is_file() or not tok_path.is_file():
+                return
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+            self._session = ort.InferenceSession(
+                str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+            )
+            self._tokenizer = Tokenizer.from_file(str(tok_path))
+            cfg_p = self.model_dir / "config.json"
+            if cfg_p.is_file():
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self._max_len = min(int(cfg.get("max_length", 512)), 512)
+                self._stride = max(64, int(self._max_len * 0.75))
+            self._available = True
+        except Exception:
+            self._available = False
+
+    def predict(self, text: str) -> Optional[Dict[str, Any]]:
+        """Run sliding-window WebGuard ONNX inference -> {is_safe, inject_prob, need_web, web_prob, effort}."""
+        if not self.available or not text or self._session is None or self._tokenizer is None:
+            return None
+        try:
+            import numpy as np
+
+            t0 = time.perf_counter()
+            enc = self._tokenizer.encode(text)
+            ids = list(enc.ids)
+            if not ids:
+                return None
+            max_len = self._max_len
+            stride = self._stride
+            chunks: List[List[int]] = []
+            if len(ids) <= max_len:
+                chunks.append(ids)
+            else:
+                start = 0
+                while start < len(ids) and len(chunks) < 16:
+                    end = min(len(ids), start + max_len)
+                    chunks.append(ids[start:end])
+                    if end >= len(ids):
+                        break
+                    start += stride
+
+            max_inj = 0.0
+            max_web = 0.0
+            best_eff_logits: Optional[List[float]] = None
+            input_names = {inp.name for inp in self._session.get_inputs()}
+
+            for ch in chunks:
+                seq = np.array([ch], dtype=np.int64)
+                mask = np.ones_like(seq, dtype=np.int64)
+                feeds = {"input_ids": seq}
+                if "attention_mask" in input_names:
+                    feeds["attention_mask"] = mask
+                outs = self._session.run(None, feeds)
+                if len(outs) >= 3:
+                    inj_l = outs[0][0]
+                    web_l = outs[1][0]
+                    eff_l = outs[2][0]
+                    inj_p = float(1.0 / (1.0 + math.exp(-float(inj_l[1] - inj_l[0])))) if len(inj_l) >= 2 else float(1.0 / (1.0 + math.exp(-float(inj_l[0]))))
+                    web_p = float(1.0 / (1.0 + math.exp(-float(web_l[1] - web_l[0])))) if len(web_l) >= 2 else float(1.0 / (1.0 + math.exp(-float(web_l[0]))))
+                    max_inj = max(max_inj, inj_p)
+                    max_web = max(max_web, web_p)
+                    if best_eff_logits is None:
+                        best_eff_logits = [float(x) for x in eff_l[:4]]
+
+            eff_idx = 1
+            if best_eff_logits:
+                eff_idx = max(range(len(best_eff_logits)), key=lambda i: best_eff_logits[i])
+            return {
+                "is_safe": max_inj < 0.5,
+                "inject_prob": round(max_inj, 4),
+                "need_web": max_web >= 0.5,
+                "web_prob": round(max_web, 4),
+                "effort": self._EFFORT_LABELS[min(eff_idx, len(self._EFFORT_LABELS) - 1)],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except Exception:
+            return None
+
+
 def _extract_ascii_entity_query(query: str) -> str:
     """Extract ASCII model/repo/tech identifiers from multilingual queries for HF/GitHub/arXiv/HN APIs."""
     tokens = re.findall(r"[A-Za-z][A-Za-z0-9._/\-]{1,40}", query or "")
     return " ".join(tokens[:5]).strip()
 
 
-def classify_omni_query(query: str) -> Tuple[str, List[str]]:
-    """Classify query language & target zero-key federated sources (<=4 parallel sources per query)."""
+def classify_omni_query(query: str, region_mode: str = "global") -> Tuple[str, List[str]]:
+    """Classify query language & target zero-key federated sources (global OR Mainland-China direct!)."""
     q = (query or "").strip()
     # Script-based language detection for native Wikipedia & localized News RSS targeting
     if re.search(r"[\u3040-\u30ff]", q):
@@ -1123,50 +1418,77 @@ def classify_omni_query(query: str) -> Tuple[str, List[str]]:
     else:
         wiki_lang = "en"
 
-    sources: List[str] = ["bing_news", "google_news"]
     is_ai = bool(_OMNI_AI_MODEL_RE.search(q))
     is_code = bool(_OMNI_CODE_DEV_RE.search(q))
     is_sci = bool(_OMNI_SCIENCE_RE.search(q))
 
+    if region_mode == "china_direct":
+        # 100% Mainland-China direct zero-key & zero-VPN endpoints (ZERO timeouts on GFW-blocked domains!)
+        if is_sci:
+            return wiki_lang, ["cn_bing_rss", "arxiv", "baike_baidu"]
+        if is_ai:
+            return wiki_lang, ["cn_bing_rss", "arxiv", "baike_baidu"]
+        if is_code:
+            return wiki_lang, ["cn_bing_rss", "github", "baike_baidu"]
+        return wiki_lang, ["cn_bing_rss", "baike_baidu"]
+
+    # Global network: full cross-ecosystem federation (including cn_bing_rss for Chinese queries!)
     if is_ai:
-        sources = ["bing_news", "google_news", "huggingface", "bing_rss"]
+        sources = ["bing_news", "google_news", "huggingface", "cn_bing_rss" if wiki_lang == "zh" else "bing_rss"]
     elif is_sci:
         sources = ["arxiv", "wikipedia", "bing_rss", "bing_news"]
     elif is_code:
         sources = ["github", "bing_rss", "hn_algolia", "google_news"]
     else:
-        sources = ["bing_rss", "google_news", "bing_news", "wikipedia"]
+        sources = (
+            ["cn_bing_rss", "google_news", "baike_baidu", "wikipedia"]
+            if wiki_lang == "zh"
+            else ["bing_rss", "google_news", "bing_news", "wikipedia"]
+        )
     return wiki_lang, sources[:4]
 
 
 class OmniZeroKeySearchProvider(BaseSearchProvider):
-    """ModelBank self-built Zero-API-Key federated 9-source live knowledge engine with RRF fusion.
+    """ModelBank self-built Zero-API-Key federated 11-source global + China-direct live knowledge engine.
 
-    Requires ZERO commercial API keys and ZERO MCP configuration: routes every query across up to 4
-    parallel public open knowledge endpoints (Bing Web RSS, Bing News RSS, Localized Google News RSS,
-    DuckDuckGo Lite, Multilingual Wikipedia, arXiv, Hacker News Algolia, GitHub Public API,
-    HuggingFace Hub API), fuses & deduplicates via Reciprocal Rank Fusion (RRF), and tolerates
-    individual source timeouts without stalling fast hits.
+    Requires ZERO commercial API keys, ZERO VPN in Mainland China, and ZERO MCP configuration:
+    routes queries across up to 4 parallel public open knowledge endpoints (`cn.bing.com` RSS,
+    Baidu Baike OpenAPI, Bing Web/News RSS, Localized Google News RSS, DuckDuckGo Lite,
+    Multilingual Wikipedia, arXiv, Hacker News Algolia, GitHub Public API, HuggingFace Hub API),
+    maintains per-provider cooldowns so blocked sources never stall fast hits, and fuses results
+    via Reciprocal Rank Fusion (RRF) with redirect unwrapping & title-overlap dedup.
     """
 
     def __init__(
         self,
         timeout_s: float = 4.5,
         providers: Optional[Dict[str, BaseSearchProvider]] = None,
+        region_mode: str = "global",
+        provider_cooldown_s: float = 60.0,
     ) -> None:
         self.timeout_s = float(timeout_s)
+        self.region_mode = region_mode if region_mode in ("global", "china_direct") else "global"
+        self.provider_cooldown_s = float(provider_cooldown_s)
+        self._provider_failures: Dict[str, int] = {}
+        self._provider_cooldown_until: Dict[str, float] = {}
         sub_t = max(0.05, min(3.4, self.timeout_s * 0.82))
         self.providers: Dict[str, BaseSearchProvider] = providers or {
             "bing_rss": BingRSSProvider(timeout_s=sub_t),
+            "cn_bing_rss": CNBingRSSProvider(timeout_s=sub_t),
             "bing_news": BingNewsRSSProvider(timeout_s=sub_t),
             "google_news": GoogleNewsRSSProvider(lang="en", timeout_s=sub_t),
             "ddg_lite": DuckDuckGoLiteProvider(timeout_s=sub_t),
             "wikipedia": WikipediaAPIProvider(lang="en", timeout_s=sub_t),
+            "baike_baidu": BaiduBaikeAPIProvider(timeout_s=sub_t),
             "arxiv": ArxivAPIProvider(timeout_s=sub_t),
             "hn_algolia": HackerNewsAlgoliaProvider(timeout_s=sub_t),
             "github": GitHubRepoAPIProvider(timeout_s=sub_t),
             "huggingface": HuggingFaceHubAPIProvider(timeout_s=sub_t),
         }
+
+    def set_region_mode(self, mode: str) -> None:
+        if mode in ("global", "china_direct"):
+            self.region_mode = mode
 
     @staticmethod
     def fuse_rrf(
@@ -1174,23 +1496,55 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
         max_results: int = 5,
         k: float = 60.0,
     ) -> List[SearchSnippet]:
-        """Reciprocal Rank Fusion with canonical URL deduplication & multi-source corroboration boost."""
+        """Reciprocal Rank Fusion with redirect unwrapping, URL & title-Jaccard dedup, and corroboration boost."""
         scores: Dict[str, float] = {}
         best_snip: Dict[str, SearchSnippet] = {}
         source_sets: Dict[str, set] = {}
+        title_toks_by_key: Dict[str, set] = {}
 
         for src_name, snips in ranked_lists:
             for rank, s in enumerate(snips, 1):
+                unwrapped_url = _unwrap_redirect_url(s.url)
+                if unwrapped_url != s.url:
+                    s = SearchSnippet(
+                        title=s.title,
+                        url=unwrapped_url,
+                        content=s.content,
+                        trust_score=s.trust_score,
+                        poison_detected=s.poison_detected,
+                        poison_reasons=list(s.poison_reasons),
+                    )
                 key = _canonicalize_url(s.url) or f"title:{(s.title or '').strip().lower()[:80]}"
                 if not key:
                     continue
+                t_toks = _title_tokens(s.title)
+                # Merge opaque Google News / duplicate syndicated stories sharing >= 0.72 title overlap
+                if key not in best_snip and len(t_toks) >= 3:
+                    for existing_key, ex_toks in title_toks_by_key.items():
+                        if len(ex_toks) >= 3:
+                            inter = len(t_toks & ex_toks)
+                            union = len(t_toks | ex_toks)
+                            if union > 0 and (inter / float(union)) >= 0.72:
+                                key = existing_key
+                                break
+
                 scores[key] = scores.get(key, 0.0) + (1.0 / (k + float(rank)))
                 source_sets.setdefault(key, set()).add(src_name)
+                if key not in title_toks_by_key:
+                    title_toks_by_key[key] = t_toks
                 prev = best_snip.get(key)
-                if prev is None or len(s.content or "") > len(prev.content or ""):
+                if prev is None:
                     best_snip[key] = s
+                else:
+                    # Prefer direct publisher URL over opaque news.google.com redirect, or richer snippet
+                    prev_opaque = "news.google.com/rss/articles/" in (prev.url or "")
+                    cur_opaque = "news.google.com/rss/articles/" in (s.url or "")
+                    if (prev_opaque and not cur_opaque) or (
+                        prev_opaque == cur_opaque and len(s.content or "") > len(prev.content or "")
+                    ):
+                        best_snip[key] = s
 
-        # Boost URLs corroborated by >=2 independent sources
+        # Boost stories corroborated by >=2 independent sources
         for key, srcs in source_sets.items():
             if len(srcs) >= 2:
                 scores[key] += 0.015 * float(len(srcs) - 1)
@@ -1199,10 +1553,16 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
         return [best_snip[u] for u in ordered[:max_results]]
 
     async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
-        wiki_lang, selected = classify_omni_query(query)
-        active_names = [n for n in selected if n in self.providers]
+        wiki_lang, selected = classify_omni_query(query, region_mode=self.region_mode)
+        now = time.monotonic()
+        active_names = [
+            n
+            for n in selected
+            if n in self.providers and self._provider_cooldown_until.get(n, 0.0) <= now
+        ]
         if not active_names:
-            active_names = list(self.providers.keys())[:3]
+            # All preferred sources cooling down or custom mock dict -> fall back to any available providers
+            active_names = [n for n in selected if n in self.providers] or list(self.providers.keys())[:3]
         per_src_cap = max(2, min(4, max_results))
         sub_timeout = max(0.05, min(3.4, self.timeout_s * 0.85))
 
@@ -1228,7 +1588,13 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
         for name, outcome in zip(active_names, raw_outcomes):
             if isinstance(outcome, BaseException):
                 errors.append(f"{name}:{type(outcome).__name__}")
+                cnt = self._provider_failures.get(name, 0) + 1
+                self._provider_failures[name] = cnt
+                if cnt >= 2:
+                    self._provider_cooldown_until[name] = time.monotonic() + self.provider_cooldown_s
             else:
+                self._provider_failures[name] = 0
+                self._provider_cooldown_until.pop(name, None)
                 ok_lists.append(outcome)
 
         if not ok_lists:
@@ -1286,7 +1652,13 @@ class CrashProofWebGateway:
         else:
             self.provider = OmniZeroKeySearchProvider(timeout_s=config.web_timeout_s)
         self.redactor = redactor or PIISecretRedactor()
-        self.sanitizer = sanitizer or AntiPoisonSanitizer()
+        self.neural_classifier = WebGuardNeuralClassifier()
+        if sanitizer is not None:
+            self.sanitizer = sanitizer
+        else:
+            guard_fn = self.neural_classifier.predict if self.neural_classifier.available else None
+            self.sanitizer = AntiPoisonSanitizer(neural_guard=guard_fn)
+        self.region_mode: str = "global"
 
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._web_inflight: Dict[str, asyncio.Future] = {}
@@ -1349,43 +1721,73 @@ class CrashProofWebGateway:
         if self._state != self.STATE_CLOSED:
             self._transition_state(self.STATE_CLOSED, "probe_succeeded")
 
-    async def probe_startup_connectivity(
-        self,
-        probe_host: Optional[str] = None,
-        probe_port: Optional[int] = None,
-    ) -> bool:
-        """Non-blocking zero-config intranet detector. Never raises."""
-        if (
-            self.config.notification_mode == "offline_only"
-            or not self.config.auto_detect_network
-        ):
-            return False
-        if probe_host is None:
-            if self.config.searxng_url:
-                parsed = urllib.parse.urlparse(self.config.searxng_url)
-                probe_host = parsed.hostname or "127.0.0.1"
-                probe_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            else:
-                probe_host = "1.1.1.1"
-                probe_port = 443
-        port = int(probe_port or 443)
+    @staticmethod
+    async def _tcp_probe(host: str, port: int, timeout_s: float) -> bool:
         try:
             _, writer = await asyncio.wait_for(
-                asyncio.open_connection(probe_host, port),
-                timeout=float(self.config.network_probe_timeout_s),
+                asyncio.open_connection(host, port),
+                timeout=timeout_s,
             )
             writer.close()
             try:
                 await writer.wait_closed()
             except Exception:
                 pass
-            self._record_success()
             return True
-        except Exception as exc:
+        except Exception:
+            return False
+
+    async def probe_startup_connectivity(
+        self,
+        probe_host: Optional[str] = None,
+        probe_port: Optional[int] = None,
+    ) -> bool:
+        """Non-blocking dual-region (Global + Mainland China direct) network detector. Never raises."""
+        if (
+            self.config.notification_mode == "offline_only"
+            or not self.config.auto_detect_network
+        ):
+            return False
+        timeout_s = max(0.2, float(self.config.network_probe_timeout_s))
+
+        # Explicit target or custom SearXNG host
+        if probe_host is not None or self.config.searxng_url:
+            if probe_host is None:
+                parsed = urllib.parse.urlparse(self.config.searxng_url)
+                probe_host = parsed.hostname or "127.0.0.1"
+                probe_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            ok = await self._tcp_probe(probe_host, int(probe_port or 443), timeout_s)
+            if ok:
+                self._record_success()
+                return True
             self._transition_state(
-                self.STATE_OPEN, f"startup_intranet_no_internet:{type(exc).__name__}"
+                self.STATE_OPEN, "startup_intranet_no_internet:ProbeFailed"
             )
             return False
+
+        # Dual-region parallel probe: works seamlessly in BOTH Mainland China (no VPN!) & Global networks
+        g_ok, cn_ok = await asyncio.gather(
+            self._tcp_probe("huggingface.co", 443, timeout_s),
+            self._tcp_probe("cn.bing.com", 443, timeout_s),
+        )
+        if g_ok:
+            self.region_mode = "global"
+            if isinstance(self.provider, OmniZeroKeySearchProvider):
+                self.provider.set_region_mode("global")
+            self._record_success()
+            return True
+        if cn_ok:
+            self.region_mode = "china_direct"
+            if isinstance(self.provider, OmniZeroKeySearchProvider):
+                self.provider.set_region_mode("china_direct")
+            self._record_success()
+            return True
+
+        self.region_mode = "offline"
+        self._transition_state(
+            self.STATE_OPEN, "startup_intranet_no_internet:DualRegionOffline"
+        )
+        return False
 
     def _fallback_from_disk(
         self,
@@ -1764,6 +2166,8 @@ class CrashProofWebGateway:
     def get_metrics(self) -> Dict[str, Any]:
         return {
             "circuit_state": self.circuit_state,
+            "region_mode": self.region_mode,
+            "neural_guard_active": bool(self.sanitizer.neural_guard is not None),
             "failure_count": self._failure_count,
             "last_error": self._last_error,
             "total_requests": self.total_requests,
