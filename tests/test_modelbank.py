@@ -7245,7 +7245,7 @@ Accelerator type: v6e
             await omni.search("测试查询2", max_results=3)
             await omni.search("测试查询3", max_results=3)
             self.assertEqual(calls["good"], 3)
-            self.assertEqual(calls["bad"], 2)  # 3rd call skipped due to cooldown!
+            self.assertEqual(calls["bad"], 1)  # 2nd & 3rd calls skipped immediately due to 1-strike EWMA exponential backoff!
 
         asyncio.run(_run_probe())
 
