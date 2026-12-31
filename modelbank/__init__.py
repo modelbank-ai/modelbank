@@ -55,6 +55,11 @@ from .mbpack import (
     decode_chunk_blob,
     encode_chunk_blob,
 )
+from .mbpack_distill import (
+    DistillStats,
+    distill_corpus_to_mbpack,
+    distill_jsonl_to_mbpack,
+)
 from .omni_experts import (
     ExpertInvocationResult,
     ExpertSpec,
@@ -186,6 +191,9 @@ __all__ = [
     "build_mbpack_from_folder",
     "audit_mbpack",
     "compact_mbpack",
+    "DistillStats",
+    "distill_corpus_to_mbpack",
+    "distill_jsonl_to_mbpack",
     "ExpertSpec",
     "ExpertInvocationResult",
     "OmniExpertCoordinator",

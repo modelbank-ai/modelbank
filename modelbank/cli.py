@@ -39,6 +39,7 @@ from .mbpack import (
     build_mbpack_from_folder,
     compact_mbpack,
 )
+from .mbpack_distill import distill_jsonl_to_mbpack
 from .ram_cache import probe_ramdisk_availability
 from .runtime_manager import ManagedRuntimeManager
 from .server import __version__, run_server
@@ -406,6 +407,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk_ig.add_argument("--trust-score", type=float, default=0.85)
     p_pk_ig.add_argument("--source-url", default="")
 
+    p_pk_ds = pk_sub.add_parser(
+        "distill",
+        help="Distill verified essence from an open-weight specialist model or JSONL trajectories into a portable .mbpack",
+    )
+    p_pk_ds.add_argument("--src", required=True, help="Source .jsonl of prompts or verified teacher trajectories")
+    p_pk_ds.add_argument("--out", required=True, help="Output .mbpack directory path")
+    p_pk_ds.add_argument("--pack-id", required=True, help="Unique lowercase pack_id")
+    p_pk_ds.add_argument("--name", default="", help="Human-readable pack name")
+    p_pk_ds.add_argument("--domain", default="code_swe", choices=VALID_DOMAINS)
+    p_pk_ds.add_argument("--ttl-class", default="evergreen_1y", choices=VALID_TTL_CLASSES)
+    p_pk_ds.add_argument("--teacher-model", default="open-specialist-corpus", help="Open-weight teacher model identifier")
+    p_pk_ds.add_argument("--teacher-endpoint", default="", help="Optional OpenAI-compatible teacher base URL")
+    p_pk_ds.add_argument("--teacher-api-key", default="", help="Optional API key for teacher endpoint")
+    p_pk_ds.add_argument("--no-verify-python", action="store_true", help="Skip Python AST/execution verification")
+
     return parser
 
 
@@ -658,6 +674,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rep = audit_mbpack(args.pack_dir, expected_encoder_id=args.encoder_id or None)
                 _print_utf8(json.dumps(rep, indent=2, ensure_ascii=False))
                 return 0 if rep.get("ok") else 1
+            if act == "distill":
+                manifest, stats = distill_jsonl_to_mbpack(
+                    src_jsonl=args.src,
+                    out_dir=args.out,
+                    pack_id=args.pack_id,
+                    name=args.name,
+                    domain=args.domain,
+                    ttl_class=args.ttl_class,
+                    teacher_model=args.teacher_model,
+                    teacher_endpoint=args.teacher_endpoint,
+                    teacher_api_key=args.teacher_api_key,
+                    verify_python=not bool(args.no_verify_python),
+                )
+                _print_utf8(json.dumps({"manifest": manifest.to_dict(), "stats": stats.to_dict()}, indent=2, ensure_ascii=False))
+                return 0
             reg = MBPackRegistry(args.data_dir)
             try:
                 if act == "list":
