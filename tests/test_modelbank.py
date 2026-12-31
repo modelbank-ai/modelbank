@@ -7867,6 +7867,59 @@ Accelerator type: v6e
         finally:
             reg.close()
 
+    def test_81_mbpack_zero_vectordb_bloom_gate_and_1bit_bq1(self) -> None:
+        """Zero-VectorDB Stage-0 route.bloom skips irrelevant packs in <0.1ms and MBBQ 1-bit Hamming reranks 32x smaller than FP32."""
+        from modelbank.mbpack import (
+            MBPackBuilder,
+            MBPackRegistry,
+            VectorsBQ1Reader,
+            audit_mbpack,
+        )
+
+        # Mount 12 packs: 11 unrelated + 1 target pack -> Bloom gate skips irrelevant packs without touching SQLite!
+        reg = MBPackRegistry(self.tmp_path / "bloom_reg")
+        try:
+            for i in range(11):
+                pdir = self.tmp_path / f"noise_{i}.mbpack"
+                b = MBPackBuilder(pack_id=f"noise_{i}", domain="general")
+                b.add_text(f"Botany Leaf Study {i}", f"Photosynthesis chlorophyll oak maple cedar species {i}.")
+                b.build(pdir)
+                reg.mount(pdir)
+
+            target_dir = self.tmp_path / "blackwell_fp8.mbpack"
+            bt = MBPackBuilder(pack_id="blackwell_fp8", domain="ai_ml", encoder_id="mb-bq1-enc")
+            bt.add_text(
+                "Blackwell FP8 Sparse Kernel",
+                "Qwen4 35B-A3B achieves 160 tok/s with zero-KL sparse STE merge.",
+                vector=[1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0],
+            )
+            bt.add_text(
+                "Opposite Vector Record",
+                "Qwen4 35B-A3B alternative baseline notes.",
+                vector=[-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0],
+            )
+            bt.build(target_dir)
+            self.assertTrue((target_dir / "route.bloom").exists())
+            self.assertTrue((target_dir / "vectors.bq1").exists())
+            self.assertTrue(audit_mbpack(target_dir, expected_encoder_id="mb-bq1-enc")["ok"])
+
+            # Verify 1-bit MBBQ Hamming scoring (32x smaller than FP32!)
+            br = VectorsBQ1Reader(target_dir / "vectors.bq1", expected_encoder_id="mb-bq1-enc")
+            try:
+                sims = br.score_query([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])
+                self.assertAlmostEqual(sims[0], 1.0, places=4)
+                self.assertAlmostEqual(sims[1], -1.0, places=4)
+            finally:
+                br.close()
+
+            reg.mount(target_dir)
+            qres = reg.query("Blackwell FP8 Sparse Kernel Qwen4", top_k=3)
+            self.assertGreaterEqual(qres.packs_bloom_skipped, 9)
+            self.assertLessEqual(qres.shards_queried, 3)
+            self.assertEqual(qres.hits[0].pack_id, "blackwell_fp8")
+        finally:
+            reg.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

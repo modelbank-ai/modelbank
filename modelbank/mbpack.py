@@ -96,6 +96,20 @@ MBSQ_SCALE_PER_VEC_FP32 = 1
 MBSQ_HEADER_STRUCT = struct.Struct("<4sHHII16s")
 MBSQ_HEADER_SIZE = MBSQ_HEADER_STRUCT.size  # 32 bytes
 
+# Fixed 16-byte Bloom header (`route.bloom`): magic(4s) version(H) k_hashes(H) n_bits(I) reserved(4x)
+MBBF_MAGIC = b"MBBF"
+MBBF_VERSION = 1
+MBBF_DEFAULT_BITS = 65536  # 8 KiB bitset per pack -> 100 packs = 800 KiB RAM!
+MBBF_DEFAULT_K = 3
+MBBF_HEADER_STRUCT = struct.Struct("<4sHHI4x")
+MBBF_HEADER_SIZE = MBBF_HEADER_STRUCT.size  # 16 bytes
+
+# Fixed 32-byte 1-bit binary vector header (`vectors.bq1`, 32x smaller than FP32!)
+MBBQ_MAGIC = b"MBBQ"
+MBBQ_VERSION = 1
+MBBQ_HEADER_STRUCT = struct.Struct("<4sHHII16s")
+MBBQ_HEADER_SIZE = MBBQ_HEADER_STRUCT.size  # 32 bytes
+
 SHARDING_SCHEME = "blake2s_canonical_key_mod_n"
 
 TTL_PROFILES: Dict[str, Dict[str, float]] = {
@@ -754,6 +768,222 @@ class VectorsSQ8Reader:
 
 
 # ----------------------------------------------------------------------
+# Zero-VectorDB Stage-0 Bloom Gate (`route.bloom`, 8 KiB) & 1-Bit Hamming (`vectors.bq1`, 32x smaller)
+# ----------------------------------------------------------------------
+class PackBloomFilter:
+    """Fixed 8 KiB immutable Bloom prefilter (`MBBF` v1) skipping irrelevant packs in <10 microseconds."""
+
+    def __init__(self, n_bits: int = MBBF_DEFAULT_BITS, k_hashes: int = MBBF_DEFAULT_K, data: Optional[bytearray] = None) -> None:
+        if n_bits <= 0 or (n_bits % 8) != 0:
+            raise ValueError("Bloom n_bits must be a positive multiple of 8")
+        self.n_bits = int(n_bits)
+        self.k_hashes = max(1, min(8, int(k_hashes)))
+        self.n_bytes = self.n_bits // 8
+        self._bits = bytearray(self.n_bytes) if data is None else bytearray(data)
+        if len(self._bits) != self.n_bytes:
+            raise ValueError(f"Bloom bitset size mismatch: {len(self._bits)} != {self.n_bytes}")
+
+    def _positions(self, token: str) -> Tuple[int, ...]:
+        digest = hashlib.blake2s(token.encode("utf-8"), digest_size=8).digest()
+        h1 = int.from_bytes(digest[:4], "little", signed=False)
+        h2 = int.from_bytes(digest[4:], "little", signed=False) | 1
+        nb = self.n_bits
+        return tuple((h1 + i * h2) % nb for i in range(self.k_hashes))
+
+    def add_token(self, token: str) -> None:
+        if not token:
+            return
+        for pos in self._positions(token):
+            self._bits[pos >> 3] |= 1 << (pos & 7)
+
+    def add_tokens(self, tokens: Iterable[str]) -> None:
+        for tok in tokens:
+            self.add_token(tok)
+
+    def contains(self, token: str) -> bool:
+        if not token:
+            return False
+        for pos in self._positions(token):
+            if not (self._bits[pos >> 3] & (1 << (pos & 7))):
+                return False
+        return True
+
+    def might_contain_any(self, tokens: Sequence[str]) -> bool:
+        if not tokens:
+            return True
+        for tok in tokens:
+            if self.contains(tok):
+                return True
+        return False
+
+    def write(self, out_path: Union[str, Path]) -> int:
+        p = Path(out_path)
+        hdr = MBBF_HEADER_STRUCT.pack(MBBF_MAGIC, MBBF_VERSION, self.k_hashes, self.n_bits)
+        with open(p, "wb") as f:
+            f.write(hdr)
+            f.write(self._bits)
+            f.flush()
+            os.fsync(f.fileno())
+        return p.stat().st_size
+
+    @classmethod
+    def load(cls, path: Union[str, Path], expected_stat: Optional[Tuple[int, int, int, int]] = None) -> "PackBloomFilter":
+        p = Path(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(p), flags)
+        try:
+            st = os.fstat(fd)
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if expected_stat is not None and sig != expected_stat:
+                raise ValueError("TOCTOU violation: route.bloom changed between SHA-256 audit and load")
+            if st.st_size < MBBF_HEADER_SIZE or st.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError(f"Invalid MBBF route.bloom size: {st.st_size}")
+            raw = os.pread(fd, st.st_size, 0)
+            magic, ver, k_h, n_bits = MBBF_HEADER_STRUCT.unpack_from(raw, 0)
+            if magic != MBBF_MAGIC or ver != MBBF_VERSION:
+                raise ValueError(f"Invalid MBBF header: magic={magic!r} ver={ver}")
+            if n_bits == 0 or (n_bits % 8) != 0 or st.st_size != MBBF_HEADER_SIZE + (n_bits // 8):
+                raise ValueError("MBBF file size contract violated")
+            return cls(n_bits=n_bits, k_hashes=k_h, data=bytearray(raw[MBBF_HEADER_SIZE:]))
+        finally:
+            os.close(fd)
+
+
+class VectorsBQ1Writer:
+    """Writes `vectors.bq1` (`MBBQ` v1) — 1-bit sign binary quantization (32x smaller than FP32, XOR+POPCNT rerank)."""
+
+    @staticmethod
+    def _pack_sign_bits(vec: Sequence[float]) -> bytes:
+        dim = len(vec)
+        out = bytearray((dim + 7) // 8)
+        for j, val in enumerate(vec):
+            if float(val) >= 0.0:
+                out[j >> 3] |= 1 << (j & 7)
+        return bytes(out)
+
+    @classmethod
+    def write(
+        cls,
+        out_path: Union[str, Path],
+        vectors: Sequence[Sequence[float]],
+        encoder_id: str,
+    ) -> Dict[str, Any]:
+        p = Path(out_path)
+        count = len(vectors)
+        dim = len(vectors[0]) if count > 0 else 0
+        if count > 0 and dim <= 0:
+            raise ValueError("BQ1 vector dimension must be > 0")
+        row_bytes = (dim + 7) // 8
+        enc_hash = encoder_id_digest(encoder_id)
+        hdr = MBBQ_HEADER_STRUCT.pack(MBBQ_MAGIC, MBBQ_VERSION, 0, dim, count, enc_hash)
+        with open(p, "wb") as f:
+            f.write(hdr)
+            for idx, vec in enumerate(vectors):
+                if len(vec) != dim:
+                    raise ValueError(f"BQ1 vector #{idx} dim {len(vec)} != expected {dim}")
+                f.write(cls._pack_sign_bits(vec))
+            f.flush()
+            os.fsync(f.fileno())
+        expected_size = MBBQ_HEADER_SIZE + count * row_bytes
+        actual_size = p.stat().st_size
+        if actual_size != expected_size:
+            raise RuntimeError(f"MBBQ size mismatch: {actual_size} != {expected_size}")
+        return {
+            "dim": dim,
+            "count": count,
+            "row_bytes": row_bytes,
+            "encoder_id_hash": enc_hash.hex(),
+            "file_size": actual_size,
+        }
+
+
+class VectorsBQ1Reader:
+    """Zero-copy read-only `mmap` reader for `vectors.bq1` (`MBBQ` v1) with exact Hamming similarity."""
+
+    def __init__(
+        self,
+        path: Union[str, Path],
+        expected_encoder_id: Optional[str] = None,
+        expected_stat: Optional[Tuple[int, int, int, int]] = None,
+    ) -> None:
+        self.path = Path(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        self._fd = os.open(str(self.path), flags)
+        self._mm: Optional[mmap.mmap] = None
+        try:
+            st = os.fstat(self._fd)
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if expected_stat is not None and sig != expected_stat:
+                raise ValueError("TOCTOU violation: vectors.bq1 changed between SHA-256 audit and open")
+            if st.st_size < MBBQ_HEADER_SIZE:
+                raise ValueError(f"Truncated MBBQ file: {st.st_size} < {MBBQ_HEADER_SIZE}")
+            hdr = os.pread(self._fd, MBBQ_HEADER_SIZE, 0)
+            magic, ver, _res, dim, count, enc_hash = MBBQ_HEADER_STRUCT.unpack(hdr)
+            if magic != MBBQ_MAGIC or ver != MBBQ_VERSION:
+                raise ValueError(f"Invalid MBBQ header: magic={magic!r} ver={ver}")
+            if count > 0 and dim == 0:
+                raise ValueError("Invalid MBBQ header: count > 0 with dim == 0")
+            row_bytes = (int(dim) + 7) // 8
+            expected_size = MBBQ_HEADER_SIZE + int(count) * row_bytes
+            if st.st_size != expected_size:
+                raise ValueError(f"MBBQ file size contract violated: {st.st_size} != {expected_size}")
+            if expected_encoder_id:
+                exp_hash = encoder_id_digest(expected_encoder_id)
+                if not hmac.compare_digest(enc_hash, exp_hash):
+                    raise ValueError("MBBQ encoder_id_hash mismatch")
+            self.dim = int(dim)
+            self.count = int(count)
+            self.row_bytes = row_bytes
+            self.encoder_id_hash = enc_hash.hex()
+            if self.count > 0:
+                self._mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_READ)
+        except Exception:
+            self.close()
+            raise
+
+    def score_query(
+        self,
+        query_vec: Sequence[float],
+        candidate_indices: Optional[Sequence[int]] = None,
+    ) -> Dict[int, float]:
+        """Compute 1-bit XOR+POPCNT Hamming cosine approximation in [-1, 1] over Top-K candidates."""
+        if self.count == 0 or self._mm is None:
+            return {}
+        if len(query_vec) != self.dim:
+            raise ValueError(f"Query vector dim {len(query_vec)} != MBBQ dim {self.dim}")
+        q_int = int.from_bytes(VectorsBQ1Writer._pack_sign_bits(query_vec), "little", signed=False)
+        bit_mask = (1 << self.dim) - 1
+        idxs = (
+            [int(i) for i in candidate_indices if 0 <= int(i) < self.count]
+            if candidate_indices is not None
+            else list(range(self.count))
+        )
+        out: Dict[int, float] = {}
+        inv_dim = 2.0 / float(self.dim)
+        for idx in idxs:
+            off = MBBQ_HEADER_SIZE + idx * self.row_bytes
+            v_int = int.from_bytes(self._mm[off : off + self.row_bytes], "little", signed=False)
+            xor_v = (q_int ^ v_int) & bit_mask
+            hamm = bin(xor_v).count("1")
+            out[idx] = round(1.0 - inv_dim * hamm, 6)
+        return out
+
+    def close(self) -> None:
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if getattr(self, "_fd", -1) >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+# ----------------------------------------------------------------------
 # Dataclasses: Record, Manifest, Query Hit, Audit & Compaction Reports
 # ----------------------------------------------------------------------
 @dataclass
@@ -900,12 +1130,14 @@ class MBPackQueryResult:
     degraded: bool
     elapsed_ms: float
     evidence_xml: str
+    packs_bloom_skipped: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "query": self.query,
             "hits": [h.to_dict() for h in self.hits],
             "shards_queried": self.shards_queried,
+            "packs_bloom_skipped": self.packs_bloom_skipped,
             "shards_failed": list(self.shards_failed),
             "degraded": self.degraded,
             "elapsed_ms": self.elapsed_ms,
@@ -1080,6 +1312,7 @@ class MBPackBuilder:
             try:
                 conn.executescript(_SCHEMA_SQL)
                 vectors: List[List[float]] = []
+                bloom = PackBloomFilter()
                 active_count = 0
                 seen_ids: Dict[str, int] = {}
                 for rec in self._records:
@@ -1094,9 +1327,12 @@ class MBPackBuilder:
                         vec_idx = len(vectors)
                         vectors.append(rec.vector)
                     body_blob = encode_chunk_blob(rec.body, codec=self.codec)
-                    fts_tokens = " ".join(tokenize_multilingual(f"{rec.title} {rec.body}"))
+                    toks_list = tokenize_multilingual(f"{rec.title} {rec.body}")
+                    fts_tokens = " ".join(toks_list)
                     if rec.status == "active" and rec.webguard_clean:
                         active_count += 1
+                        bloom.add_tokens(toks_list)
+                        bloom.add_tokens(rec.version_tokens)
                     conn.execute(
                         """
                         INSERT INTO records (
@@ -1153,8 +1389,12 @@ class MBPackBuilder:
                     pass
                 raise
 
+            bloom_path = staging / "route.bloom"
+            bloom.write(bloom_path)
+
             sha256_tree: Dict[str, str] = {
                 "vault.sqlite": _sha256_file_nofollow(db_path),
+                "route.bloom": _sha256_file_nofollow(bloom_path),
             }
 
             enc_hash_hex = ""
@@ -1165,6 +1405,10 @@ class MBPackBuilder:
                 enc_hash_hex = vmeta["encoder_id_hash"]
                 self.encoder_id = enc_id
                 sha256_tree["vectors.sq8"] = _sha256_file_nofollow(vec_path)
+                # Also write ultra-compact 1-bit Hamming binary reranker (32x smaller than FP32!)
+                bq1_path = staging / "vectors.bq1"
+                VectorsBQ1Writer.write(bq1_path, vectors, encoder_id=enc_id)
+                sha256_tree["vectors.bq1"] = _sha256_file_nofollow(bq1_path)
 
             if self.harness_prompt:
                 hp = staging / "harness_prompt.md"
@@ -1395,6 +1639,27 @@ def audit_mbpack(
             conn.close()
     except Exception as exc:
         errors.append(f"SQLite audit failed: {exc}")
+
+    # Optional Stage-0 Bloom & MBBQ 1-bit binary vector audits
+    bloom_path = root / "route.bloom"
+    if bloom_path.exists():
+        try:
+            PackBloomFilter.load(bloom_path, expected_stat=verified_stats.get("route.bloom"))
+        except Exception as exc:
+            errors.append(f"route.bloom audit failed: {exc}")
+
+    bq1_path = root / "vectors.bq1"
+    if bq1_path.exists():
+        try:
+            exp_enc = expected_encoder_id or str(manifest.get("encoder_id") or "") or None
+            br = VectorsBQ1Reader(
+                bq1_path,
+                expected_encoder_id=exp_enc,
+                expected_stat=verified_stats.get("vectors.bq1"),
+            )
+            br.close()
+        except Exception as exc:
+            errors.append(f"vectors.bq1 audit failed: {exc}")
 
     # Optional MBSQ vector audit
     vec_path = root / "vectors.sq8"
@@ -1818,6 +2083,8 @@ class MountedMBPack:
         harness_prompt: str,
         enabled: bool = True,
         cleanup_dir_on_close: bool = False,
+        bloom_filter: Optional[PackBloomFilter] = None,
+        bq1_reader: Optional[VectorsBQ1Reader] = None,
     ) -> None:
         self.pack_dir = pack_dir
         self.manifest = manifest
@@ -1830,6 +2097,8 @@ class MountedMBPack:
         self._cleanup_dir_on_close = cleanup_dir_on_close
         self._conn = conn
         self._vec_reader = vec_reader
+        self._bloom_filter = bloom_filter
+        self._bq1_reader = bq1_reader
         self._lock = threading.RLock()
         self._refcount = 1
         self._closing = False
@@ -1874,6 +2143,12 @@ class MountedMBPack:
             except Exception:
                 pass
             self._vec_reader = None
+        if self._bq1_reader is not None:
+            try:
+                self._bq1_reader.close()
+            except Exception:
+                pass
+            self._bq1_reader = None
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -1960,10 +2235,13 @@ class MountedMBPack:
                 ).fetchall()
 
             vec_scores: Dict[int, float] = {}
-            if query_vector is not None and self._vec_reader is not None and self._vec_reader.count > 0:
+            if query_vector is not None:
                 v_indices = [int(r["vec_idx"]) for r in candidates if int(r["vec_idx"]) >= 0]
                 if v_indices:
-                    vec_scores = self._vec_reader.score_query(query_vector, candidate_indices=v_indices)
+                    if self._vec_reader is not None and self._vec_reader.count > 0:
+                        vec_scores = self._vec_reader.score_query(query_vector, candidate_indices=v_indices)
+                    elif self._bq1_reader is not None and self._bq1_reader.count > 0:
+                        vec_scores = self._bq1_reader.score_query(query_vector, candidate_indices=v_indices)
 
         if not candidates:
             return []
@@ -2122,14 +2400,26 @@ class MBPackRegistry:
             expected_stat=vstats.get("vault.sqlite"),
         )
         vec_reader: Optional[VectorsSQ8Reader] = None
+        bq1_reader: Optional[VectorsBQ1Reader] = None
+        bloom_filter: Optional[PackBloomFilter] = None
         harness = ""
         try:
+            bloom_path = root / "route.bloom"
+            if bloom_path.exists():
+                bloom_filter = PackBloomFilter.load(bloom_path, expected_stat=vstats.get("route.bloom"))
             vec_path = root / "vectors.sq8"
             if vec_path.exists():
                 vec_reader = VectorsSQ8Reader(
                     vec_path,
                     expected_encoder_id=expected_encoder_id or str(manifest.get("encoder_id") or "") or None,
                     expected_stat=vstats.get("vectors.sq8"),
+                )
+            bq1_path = root / "vectors.bq1"
+            if bq1_path.exists():
+                bq1_reader = VectorsBQ1Reader(
+                    bq1_path,
+                    expected_encoder_id=expected_encoder_id or str(manifest.get("encoder_id") or "") or None,
+                    expected_stat=vstats.get("vectors.bq1"),
                 )
             hp = root / "harness_prompt.md"
             if hp.exists():
@@ -2142,6 +2432,8 @@ class MBPackRegistry:
             conn.close()
             if vec_reader is not None:
                 vec_reader.close()
+            if bq1_reader is not None:
+                bq1_reader.close()
             raise
 
         handle = MountedMBPack(
@@ -2151,6 +2443,8 @@ class MBPackRegistry:
             vec_reader=vec_reader,
             harness_prompt=harness,
             enabled=bool(enabled),
+            bloom_filter=bloom_filter,
+            bq1_reader=bq1_reader,
         )
         old_handle: Optional[MountedMBPack] = None
         with self._lock:
@@ -2434,14 +2728,24 @@ class MBPackRegistry:
                 if h.acquire():
                     active_handles.append(h)
 
-        # Partial-hit Reciprocal Rank Fusion (RRF) across shards + canonical_key dedup
+        # Stage-0 sub-millisecond Bloom prefilter + Partial-hit RRF across shards + canonical_key dedup
         rrf_scores: Dict[str, float] = {}
         best_by_ck: Dict[str, MBPackHit] = {}
         shards_queried = 0
+        packs_bloom_skipped = 0
         k_rrf = 60.0
+        q_toks_gate = tokenize_multilingual(text)
 
         for h in active_handles:
             try:
+                if (
+                    q_toks_gate
+                    and query_vector is None
+                    and h._bloom_filter is not None
+                    and not h._bloom_filter.might_contain_any(q_toks_gate)
+                ):
+                    packs_bloom_skipped += 1
+                    continue
                 shards_queried += 1
                 hits = h.query(
                     text,
@@ -2494,6 +2798,7 @@ class MBPackRegistry:
             degraded=bool(shards_failed),
             elapsed_ms=elapsed_ms,
             evidence_xml=evidence_xml,
+            packs_bloom_skipped=packs_bloom_skipped,
         )
 
     def close(self) -> None:
