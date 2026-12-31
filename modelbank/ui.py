@@ -144,6 +144,9 @@ _STUDIO_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ModelBank Studio</title>
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" id="mb-theme-color" content="#FFFFFF" />
+  <meta name="application-name" content="ModelBank Studio" />
   <link rel="icon" type="image/png" href="/assets/icons/modelbank_app_icon.png" />
   <style>
 __MODELBANK_THEME_CSS__
@@ -1253,6 +1256,86 @@ __MODELBANK_THEME_CSS__
       .page-scroll { padding: 12px 16px 40px; }
       .settings-grid { grid-template-columns: 1fr; }
       .settings-nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-subtle); }
+    }
+
+    /* ==============================================================
+       Studio 2.1 Refinement Layer · modelbank.ai Swiss Monochrome + Live Emerald
+       Additive only: brand-exact zinc ink scale, #E4E4E7 hairlines, calmer
+       focus rings, tactile press feedback, reduced-motion & native chrome.
+       ============================================================== */
+    html:not([data-theme="dark"]) {
+      --bg-sidebar: #FAFAFA;
+      --bg-surface-subtle: #FAFAFA;
+      --bg-surface-muted: #F4F4F5;
+      --bg-code: #FAFAFA;
+      --bg-user-bubble: #F4F4F5;
+      --bg-hover: rgba(9, 9, 11, 0.045);
+      --text-primary: #09090B;
+      --text-secondary: #3F3F46;
+      --text-muted: #71717A;
+      --text-faint: #A1A1AA;
+      --border: #E4E4E7;
+      --border-subtle: #EFEFF1;
+      --border-hover: #D4D4D8;
+    }
+    :root {
+      --mb-ink-2: #52525B;
+      --mb-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --mb-ring: 0 0 0 3px rgba(16, 185, 129, 0.22);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #09090B;
+      --bg-sidebar: #0F0F11;
+      --border: rgba(255, 255, 255, 0.085);
+      --border-subtle: rgba(255, 255, 255, 0.05);
+      --mb-ring: 0 0 0 3px rgba(52, 211, 153, 0.26);
+    }
+    html { text-rendering: optimizeLegibility; font-kerning: normal; }
+    body { letter-spacing: -0.003em; }
+    ::selection { background: rgba(16, 185, 129, 0.22); }
+    * { scrollbar-width: thin; scrollbar-color: rgba(113, 113, 122, 0.30) transparent; }
+    .brand-ver, .mb-badge-mono, .api-url-code, #ctx-meter { font-variant-numeric: tabular-nums; }
+
+    .mb-btn, .mb-icon-btn, .nav-item, .pop-row, .starter-chip, .mb-seg-btn, .mb-dd-trigger, .mb-dd-opt,
+    .send-circle-btn, .plus-btn, .model-effort-btn, .mb-switch {
+      transition: background-color 140ms var(--mb-ease-out), border-color 140ms var(--mb-ease-out),
+        color 140ms var(--mb-ease-out), box-shadow 180ms var(--mb-ease-out), transform 120ms var(--mb-ease-out),
+        opacity 140ms ease;
+    }
+    .mb-btn:active:not(:disabled), .mb-icon-btn:active, .plus-btn:active, .starter-chip:active,
+    .send-circle-btn:active:not(:disabled), .model-effort-btn:active { transform: scale(0.97); }
+    .mb-btn-primary { background: #09090B; border-color: #09090B; }
+    .mb-btn-primary:hover:not(:disabled) { background: #27272A; border-color: #27272A; }
+    .mb-btn-emerald:hover:not(:disabled) { background: #059669; border-color: #059669; }
+    [data-theme="dark"] .mb-btn-primary { background: #10B981; border-color: #10B981; }
+    [data-theme="dark"] .mb-btn-primary:hover:not(:disabled),
+    [data-theme="dark"] .mb-btn-emerald:hover:not(:disabled) { background: #34D399; border-color: #34D399; }
+    .mb-btn-ghost:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-hover); color: var(--text-primary); }
+    .mb-btn-subtle:hover:not(:disabled), .mb-icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .mb-dd-trigger:hover { border-color: var(--border-hover); }
+    .mb-input:focus, .mb-textarea-field:focus { border-color: var(--border-strong); box-shadow: var(--mb-ring); background: var(--bg-surface); }
+    .mb-input::placeholder, .mb-textarea-field::placeholder, .cmdk-input::placeholder { color: var(--text-faint); }
+    .composer-pill:focus-within { box-shadow: var(--shadow-composer), var(--mb-ring); }
+    .starter-chip:hover { box-shadow: var(--shadow-xs); }
+    .nav-item.is-active svg { color: var(--accent-primary); }
+    .mb-toast { background: #09090B; border: 1px solid rgba(255, 255, 255, 0.08); }
+    [data-theme="dark"] .mb-toast { background: #18181B; }
+    .mb-btn:focus-visible, .mb-icon-btn:focus-visible, .mb-switch:focus-visible, .mb-seg-btn:focus-visible,
+    .mb-dd-trigger:focus-visible, .mb-dd-opt:focus-visible, .nav-item:focus-visible, .pop-row:focus-visible,
+    .plus-btn:focus-visible, .send-circle-btn:focus-visible, .starter-chip:focus-visible, .model-effort-btn:focus-visible,
+    .brand-link:focus-visible {
+      outline: none; box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent-live);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important; scroll-behavior: auto !important;
+      }
+    }
+    @media (display-mode: standalone), (display-mode: minimal-ui) {
+      html, body { overscroll-behavior: none; }
+      .sidebar { user-select: none; -webkit-user-select: none; }
     }
   </style>
 </head>
@@ -2514,6 +2597,8 @@ __MODELBANK_THEME_CSS__
          ============================================================== */
       function applyTheme() {
         document.documentElement.setAttribute("data-theme", state.theme);
+        var themeMeta = document.getElementById("mb-theme-color");
+        if (themeMeta) { themeMeta.setAttribute("content", state.theme === "dark" ? "#09090B" : "#FFFFFF"); }
         var icon = document.getElementById("theme-icon");
         if (icon) {
           icon.innerHTML = state.theme === "dark"

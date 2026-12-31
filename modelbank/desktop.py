@@ -391,6 +391,11 @@ def build_app_window_command(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-extensions",
+        # Native-app feel: no "Restore pages?" bubble after a crash, no translate prompt on the
+        # bilingual UI, and no two-finger swipe accidentally navigating away from Studio.
+        "--hide-crash-restore-bubble",
+        "--disable-features=Translate",
+        "--overscroll-history-navigation=0",
     ]
     plat = (platform_name or sys.platform).lower()
     if plat.startswith("linux"):
