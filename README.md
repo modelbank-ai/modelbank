@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-09090B?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20(pure%20stdlib)-10B981?style=flat-square" alt="Zero dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%E2%80%933.12-09090B?style=flat-square" alt="Python 3.9–3.12" />
-  <img src="https://img.shields.io/badge/tests-71%2F71%20passing-10B981?style=flat-square" alt="71/71 tests" />
+  <img src="https://img.shields.io/badge/tests-80%2F80%20passing-10B981?style=flat-square" alt="80/80 tests" />
 </p>
 
 <p align="center">
@@ -27,9 +27,9 @@
 |---|---|
 | ⚡ **Runs on what you own** | One command profiles your 4 / 8 / 12 / 24 GB NVIDIA or AMD GPU, Ryzen AI Max+ 395 / 495, Apple M1–M5 or Cloud TPU v6e and auto-selects an MoE offload or Strata streaming tier. |
 | 🔌 **Plugs into every agent** | Share your local model as **OpenAI Chat**, **OpenAI Responses** and **Anthropic Messages** endpoints — 1-click snippets for OpenCode, Codex CLI, Claude Code, Cursor / Cline and Python. |
-| 🧠 **Gets smarter with use** | 4-tier GPU + RAMDisk + CPU + NVMe memory fabric, single-flight coalescing, a contextual bandit router, portable Knowledge Capsules and test-time multi-expert self-correction. |
-| 🛡️ **Safe by default** | Anti-poisoned web gateway with PII / secret redaction, ToolCall & computer-use guard, SSRF and HTTP-smuggling hardening, hot-swappable Skill Cartridges isolated from `xhigh` reasoning. |
-| 🪶 **Zero dependencies** | Pure Python 3.9–3.12 standard library, SQLite WAL + FTS5 storage, no CDNs, no build step. **71/71** unit, security, protocol & chaos tests. |
+| 🧠 **Gets smarter with use** | **`.mbpack` v1.0** portable temporal knowledge vaults (`modelbank pack distill` distills verified essence from any open model), 4-tier GPU + RAMDisk + CPU + NVMe memory fabric, single-flight coalescing and offline `K=2..8` execution-verified multi-expert search. |
+| 🛡️ **Safe by default** | **Zero-key self-healing federated web gateway** (China + Global EWMA hedged routing, zero commercial API keys), 1,833-language WebGuard anti-poisoning, PII redaction, ToolCall guard, SHA-256 pre-open `.mbpack` verification and hot-swappable Skill Cartridges isolated from `xhigh`. |
+| 🪶 **Zero dependencies** | Pure Python 3.9–3.12 standard library, SQLite WAL + FTS5 storage, no CDNs, no build step. **80/80** unit, security, protocol, `.mbpack` & chaos tests. |
 
 ---
 
@@ -149,9 +149,9 @@ curl -s http://127.0.0.1:8088/v1/chat/completions -H "Content-Type: application/
 - **4-tier memory fabric** — Tier-0 `tmpfs` RAMDisk + bounded in-RAM LRU (`< 0.05 ms` hits, `> 90%` less NVMe write wear), Tier-1 GPU VRAM & prefix-KV routing, Tier-2 CPU single-flight coalescing, Tier-3 durable NVMe SQLite WAL + FTS5.
 - **100-concurrency single-flight** — 100 identical simultaneous requests collapse into **1** backend call and **1** atomic cache write.
 - **Hot-plug multi-backend pool** — `POST /v1/modelbank/backends` to scale out, `DELETE` to drain to zero in-flight and remove with **zero dropped requests**; weighted least-inflight routing and per-node circuit breakers.
-- **Multi-expert collaboration** — task profiling (`terminal_swe`, `osworld_gui`, `browsecomp_research`, `science_math_arc`, `visual_aesthetic_3d`, `general`), K=2 parallel consensus drafting, deterministic AST / JSON / HTML / SVG / GLSL validators, an independent critic and zero-waste conditional self-correction — `choices[0].message.content` stays pure, telemetry lives in `modelbank_meta`.
-- **Pluggable Skill Cartridges** — hot-swap `vllm_lora`, `gguf_lora`, `peft_dir` or prompt-harness cartridges from Studio, CLI (`modelbank skills`) or REST, with effort-tier isolation that keeps specialists away from `xhigh` math and competitive programming.
-- **Anti-poisoned web gateway** — outbound PII / secret / private-IP redaction, intranet auto-offline / auto-online, EN + ZH prompt-injection neutralisation, domain trust scoring and multi-tier offline degradation.
+- **Multi-expert collaboration & Offline `K`-way Search** — task profiling (`terminal_swe`, `osworld_gui`, `browsecomp_research`, `science_math_arc`, `visual_aesthetic_3d`, `general`), `K=2..8` parallel consensus drafting, isolated Python execution verifier + AST / JSON / HTML / SVG / GLSL validators, optional `PackExpert-Global` neural candidate scoring and zero-waste conditional self-correction.
+- **`.mbpack` v1.0 Open Knowledge & Skill Cartridges** ([spec](docs/MBPACK_SPEC_V1.md)) — build (`modelbank pack build`), distill verified essence from any open-weight specialist model (`modelbank pack distill`), audit SHA-256 + read-only immutable SQLite + MBSQ vectors (`modelbank pack audit`), hot-mount with zero GPU VRAM overhead (`modelbank pack mount`), query across cluster shards with CJK-bigram FTS5 + temporal decay RRF, and run `SIGBUS`-safe LSM compaction with trust-monotonic anti-hijack superseding (`modelbank pack compact`).
+- **Zero-Key Self-Healing Federated Web Gateway** — works out-of-the-box in China and globally with zero commercial API keys via declarative JSON manifests (`web_sources.json`), EWMA latency/failure self-healing, 350 ms hedged fan-out, outbound PII redaction, WebGuard anti-poisoning and automatic ingestion of verified web evidence into your local `.mbpack` vault.
 - **ToolCall & computer-use guard** — normalises raw `<tool_call>` XML into structured `tool_calls`, clamps GUI coordinates and flags destructive shell commands.
 - **Self-evolution & Knowledge Capsules** — contextual UCB1 bandit router, experience distiller, speculative prefetcher, offline LoRA evolver behind a zero-regression canary gate, and SHA256-verified `.tar.gz` capsules that move everything to a new host or base model.
 - **Host guard** — freezes cache growth and shrinks RAMDisk / SQLite caches before your machine can OOM or fill its SSD, while protecting the verified experience bank.
@@ -171,13 +171,16 @@ flowchart LR
 
 ---
 
-## Models built for ModelBank
+## Models & `.mbpack` Vaults built for ModelBank
 
-| Model | Status | What it is |
+| Artifact | Status | What it is |
 | --- | --- | --- |
-| [**`ModelBank/ModelBank-MB1-Ultra`**](https://huggingface.co/ModelBank) | ⏳ final zero-regression gate | Flagship 35B-total / 3B-active MoE (256 experts + vision) in BF16 · 2D FP8 · Dynamic 2.0 GGUF · Strata v3 |
+| [**`ModelBank/ModelBank-MB1-Ultra`**](https://huggingface.co/ModelBank) | ⏳ final verification | Flagship 35B-total / 3B-active MoE (`KL=0.0` sparse-STE merge, 201 languages) in BF16 · 2D FP8 · Dynamic GGUF · Strata v3 |
+| **`ModelBank/ModelBank-WebGuard-Global`** | 🔜 staged for release | 140.5M / 42.2M active **1,833-language** firewall, web & effort router (`8.75 ms` CPU ONNX, `99.64%` indirect RAG shield, `100.0%` 55-lang benign) |
+| **`ModelBank/ModelBank-WebGuard-Nano`** | 🔜 staged for release | 49.83M ultra-light 10-language prompt-injection guard, web trigger & effort router (Pure JAX 0→1) |
+| **`ModelBank/ModelBank-PackExpert-Global`** | ⏳ TPU `v6e-1` training | 1,833-language 4-head `.mbpack` curator (`admit`, 6-tier `ttl_tier`, 8-domain `domain_shard`) & offline Best-of-N `candidate_verifier` |
+| **`ModelBank/ModelBank-Starter-Packs`** | 🔜 staged for release | Official Apache-2.0 `.mbpack` v1.0 starter vaults (`modelbank-engine-docs`, `open-swe-algorithms`, `open-math-reasoning`) |
 | [**`maxhuangmax/Qwen4-35B-A3B-ApexRL-Max`**](https://huggingface.co/maxhuangmax/Qwen4-35B-A3B-ApexRL-Max) | ✅ live | 92.50% full AIME 2025 · 86.87% GPQA-Diamond · BF16 / FP8 / GGUF / Strata v3 |
-| **`ModelBank-WebGuard-Nano`** | 🔜 coming to [huggingface.co/ModelBank](https://huggingface.co/ModelBank) | 49.83M-parameter 10-language prompt-injection guard, web trigger and effort router |
 
 <p align="center">
   <a href="https://huggingface.co/ModelBank"><img src="assets/modelbank_mb1_ultra_logo.png" alt="ModelBank-MB1-Ultra" width="560" /></a>
@@ -246,6 +249,7 @@ modelbank capsule-import --data-dir ./new_node_data --capsule ./backups/capsule.
 | `GET` · `POST` · `DELETE /v1/modelbank/backends` | backend pool inspection, hot-add and graceful drain |
 | `POST /v1/modelbank/feedback` | ratings & corrections → bandit, experience bank, RPO queue |
 | `GET` · `POST` · `DELETE /v1/modelbank/kb` | versioned enterprise knowledge (SQLite FTS5) |
+| `GET` · `POST /v1/modelbank/packs/*` | `.mbpack` v1.0 mount, unmount, query, ingest, LSM compact & SHA-256 audit |
 | `GET` · `POST /v1/modelbank/experts` | 256+N Omni-Expert workers |
 | `GET /v1/modelbank/status` · `GET /health` | live telemetry and a lightweight health probe |
 
@@ -256,10 +260,10 @@ modelbank capsule-import --data-dir ./new_node_data --capsule ./backups/capsule.
 ## Verification & security
 
 ```bash
-pytest -q        # 71 passed
+python3 -m unittest tests/test_modelbank.py   # 80 passed
 ```
 
-The suite covers 100-concurrency stampedes and single-flight coalescing, SQLite WAL persistence and LRU eviction, 3-layer anti-poisoning and PII redaction, web chaos (hangs, HTTP 500) with circuit breakers, air-gapped self-evolution, the zero-regression LoRA canary gate, Knowledge Capsule export / import with tar-traversal rejection, admin auth via `hmac.compare_digest`, SSRF (including IPv6 transition addresses and DNS-rebinding pinning), HTTP/1.1 smuggling and header limits, multi-protocol API translation, Studio UI security (DOM XSS scheme filter, session-scoped admin key) and desktop lifecycle hygiene.
+The suite covers 100-concurrency stampedes and single-flight coalescing, SQLite WAL persistence and LRU eviction, **`.mbpack` v1.0** SHA-256 pre-open audit, zip-bomb defense, read-only SQLite authorizer & virtual-table blocking, version-guarded SimHash & trust-monotonic LSM compaction, `modelbank pack distill` open-model essence verification, zero-key EWMA hedged web routing, offline `K`-way isolated Python verification, 3-layer anti-poisoning and PII redaction, air-gapped self-evolution, Knowledge Capsules, admin auth via `hmac.compare_digest`, SSRF hardening, HTTP/1.1 smuggling, multi-protocol API translation and Studio UI security.
 
 ---
 
@@ -271,7 +275,8 @@ The suite covers 100-concurrency stampedes and single-flight coalescing, SQLite 
 
 - **一条命令适配你的硬件：** `modelbank run --dry-run` 自动识别 4 / 8 / 12 / 24 GB NVIDIA 与 AMD 显卡、Ryzen AI Max+ 395 / 495、Apple M1–M5、Cloud TPU v6e，选择最合适的 MoE 卸载或 Strata 流式档位。
 - **一键对外提供 API：** 同时兼容 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 协议，OpenCode、Codex CLI、Claude Code、Cursor 可直接接入；支持本机、局域网、Cloudflare 隧道与 Tailscale 四种访问范围。
-- **越用越聪明、默认安全：** 多专家协作自我纠错、可迁移知识胶囊、技能卡热插拔（与 `xhigh` 深度推理隔离），以及 PII 脱敏、工具调用守卫与 SSRF 防护；71/71 项测试全部通过。
+- **`.mbpack` v1.0 开放知识卡带与开源大模型精华提炼：** 支持 `modelbank pack build / distill / audit / mount / query / compact`，可把任意开源专家模型的验证解法提炼成 SHA-256 校验、时间衰减分层、支持中文双字 FTS5 与集群分片的便携 `.mbpack` 知识库，让 3B 激活小核心零额外显存即可按需调度；配合离线 `K=2..8` 并行沙箱代码验证，全面拔高离线深度推理上限。
+- **零 Key 全球/国内自适应联网与安全底座：** 无需任何商业 API Key，内置 EWMA 自愈对冲路由（国内直连与海外全网自动切换）、1,833 语种防投毒守卫、PII 脱敏、工具调用守卫与 SSRF 防护；**80/80 项自动化测试全部通过**。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/install.sh | bash
