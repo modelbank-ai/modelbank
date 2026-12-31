@@ -7249,6 +7249,123 @@ Accelerator type: v6e
 
         asyncio.run(_run_probe())
 
+    def test_74_declarative_json_manifest_hot_reload_and_ewma_self_healing(self) -> None:
+        """Verify zero-code hot-pluggable JSON source manifests, 4 universal drivers, live EWMA self-healing backoff, and hedged fan-out."""
+        from modelbank import (
+            BaseSearchProvider,
+            GenericSpecSearchProvider,
+            OmniZeroKeySearchProvider,
+            SearchSnippet,
+            WebSourceSpec,
+            load_web_source_specs,
+        )
+
+        # 1. Hot-pluggable JSON manifest override: disable built-in + add custom regional source with ZERO Python edits
+        cfg_dir = self.tmp_path / "dyn_sources_cfg"
+        drop_d = cfg_dir / "web_sources.d"
+        drop_d.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "web_sources.json").write_text(
+            json.dumps([{"id": "google_news", "enabled": False}]),
+            encoding="utf-8",
+        )
+        (drop_d / "99_custom_tech.json").write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {
+                            "id": "custom_intranet_wiki",
+                            "driver": "json_map",
+                            "url_template": "https://wiki.example.org/api?q={query}&lang={lang}",
+                            "domains": ["code", "general"],
+                            "langs": ["zh", "*"],
+                            "priority": 1.5,
+                            "json_items_path": "results",
+                            "json_fields": {"title": "name", "url": "href", "content": "summary"},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        specs = load_web_source_specs(str(cfg_dir))
+        spec_ids = {s.id for s in specs}
+        self.assertNotIn("google_news", spec_ids)
+        self.assertIn("custom_intranet_wiki", spec_ids)
+        self.assertIn("cn_bing_rss", spec_ids)
+
+        # 2. Universal drivers: json_map & html_links parsing + URL templating
+        custom_sp = next(s for s in specs if s.id == "custom_intranet_wiki")
+        gprov = GenericSpecSearchProvider(custom_sp)
+        built_url = gprov.build_url("分布式锁", lang="zh", max_results=3)
+        self.assertIn("lang=zh", built_url)
+        parsed_j = gprov.parse_response(
+            json.dumps({"results": [{"name": "Redis Lock", "href": "https://wiki.example.org/lock", "summary": "Redlock notes"}]}).encode("utf-8"),
+            lang="zh",
+        )
+        self.assertEqual(len(parsed_j), 1)
+        self.assertEqual(parsed_j[0].url, "https://wiki.example.org/lock")
+
+        html_sp = WebSourceSpec(id="h1", driver="html_links", url_template="https://example.org/?q={query}")
+        parsed_h = GenericSpecSearchProvider(html_sp).parse_response(
+            b'<html><body><a href="https://example.org/doc1"><b>Doc One</b></a></body></html>'
+        )
+        self.assertEqual(len(parsed_h), 1)
+        self.assertEqual(parsed_h[0].title, "Doc One")
+
+        # 3. Live EWMA self-healing + Hedged fan-out (backup NOT called when fast primary top-2 fill max_results!)
+        async def _run_mesh() -> None:
+            called = {"fast1": 0, "fast2": 0, "backup3": 0, "flaky": 0}
+
+            class _MockP(BaseSearchProvider):
+                def __init__(self, key: str, items, delay: float = 0.0, fail: bool = False):
+                    self.key = key
+                    self.items = items
+                    self.delay = delay
+                    self.fail = fail
+
+                async def search(self, query: str, max_results: int = 5):
+                    called[self.key] += 1
+                    if self.delay > 0:
+                        await asyncio.sleep(self.delay)
+                    if self.fail:
+                        raise RuntimeError("network blocked")
+                    return self.items[:max_results]
+
+            omni = OmniZeroKeySearchProvider(
+                timeout_s=2.0,
+                hedge_delay_s=0.15,
+                provider_cooldown_s=60.0,
+                providers={
+                    "fast1": _MockP("fast1", [SearchSnippet("A1", "https://a1.example/1", "body1"), SearchSnippet("A2", "https://a2.example/2", "body2")]),
+                    "fast2": _MockP("fast2", [SearchSnippet("B1", "https://b1.example/1", "body3")]),
+                    "backup3": _MockP("backup3", [SearchSnippet("C1", "https://c1.example/1", "body4")]),
+                },
+            )
+            res = await omni.search("quick query", max_results=3)
+            self.assertEqual(len(res), 3)
+            self.assertEqual(called["backup3"], 0)  # Fast top-2 satisfied max_results -> backup not even woken!
+
+            # Failure immediately triggers EWMA backoff without hardcoding region!
+            omni2 = OmniZeroKeySearchProvider(
+                timeout_s=2.0,
+                hedge_delay_s=0.05,
+                provider_cooldown_s=60.0,
+                providers={
+                    "flaky": _MockP("flaky", [], fail=True),
+                    "fast1": _MockP("fast1", [SearchSnippet("OK", "https://ok.example/1", "ok body")]),
+                },
+            )
+            r1 = await omni2.search("q1", max_results=2)
+            self.assertEqual(len(r1), 1)
+            health = omni2.get_source_health()
+            self.assertTrue(health["flaky"]["cooling_down"])
+            self.assertEqual(health["flaky"]["consec_failures"], 1)
+            # Second call automatically skips cooling-down flaky provider!
+            await omni2.search("q2", max_results=2)
+            self.assertEqual(called["flaky"], 1)
+
+        asyncio.run(_run_mesh())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1395,6 +1395,352 @@ class WebGuardNeuralClassifier:
             return None
 
 
+# ----------------------------------------------------------------------
+# Declarative Hot-Pluggable Web Source Manifest + EWMA Self-Healing Mesh
+# ----------------------------------------------------------------------
+@dataclass
+class WebSourceSpec:
+    """Declarative zero-code web source descriptor (hot-pluggable via web_sources.json / web_sources.d/*.json)."""
+
+    id: str
+    driver: str  # "rss" | "atom" | "json_map" | "html_links"
+    url_template: str
+    domains: List[str] = field(default_factory=lambda: ["general"])
+    langs: List[str] = field(default_factory=lambda: ["*"])
+    enabled: bool = True
+    priority: float = 1.0
+    use_ascii_query: bool = False
+    use_lemma_query: bool = False
+    json_items_path: str = ""
+    json_fields: Dict[str, str] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "WebSourceSpec":
+        return cls(
+            id=str(d["id"]).strip(),
+            driver=str(d.get("driver") or "rss").strip().lower(),
+            url_template=str(d["url_template"]).strip(),
+            domains=[str(x).lower() for x in (d.get("domains") or ["general"])],
+            langs=[str(x).lower() for x in (d.get("langs") or ["*"])],
+            enabled=bool(d.get("enabled", True)),
+            priority=float(d.get("priority", 1.0)),
+            use_ascii_query=bool(d.get("use_ascii_query", False)),
+            use_lemma_query=bool(d.get("use_lemma_query", False)),
+            json_items_path=str(d.get("json_items_path") or ""),
+            json_fields={str(k): str(v) for k, v in (d.get("json_fields") or {}).items()},
+            headers={str(k): str(v) for k, v in (d.get("headers") or {}).items()},
+        )
+
+
+DEFAULT_WEB_SOURCE_MANIFEST: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "cn_bing_rss",
+        "driver": "rss",
+        "url_template": "https://cn.bing.com/search?format=rss&q={query}",
+        "domains": ["general", "ai", "code", "science"],
+        "langs": ["zh", "*"],
+        "priority": 1.15,
+    },
+    {
+        "id": "bing_rss",
+        "driver": "rss",
+        "url_template": "https://www.bing.com/search?format=rss&q={query}",
+        "domains": ["general", "ai", "code", "science"],
+        "langs": ["en", "*"],
+        "priority": 1.10,
+    },
+    {
+        "id": "bing_news",
+        "driver": "rss",
+        "url_template": "https://www.bing.com/news/search?format=rss&q={query}",
+        "domains": ["general", "ai", "science"],
+        "langs": ["*"],
+        "priority": 1.08,
+    },
+    {
+        "id": "google_news",
+        "driver": "rss",
+        "url_template": "https://news.google.com/rss/search?q={query}&hl={gnews_hl}&gl={gnews_gl}&ceid={gnews_ceid}",
+        "domains": ["general", "ai", "code"],
+        "langs": ["zh", "en", "ja", "ko", "ru", "ar", "*"],
+        "priority": 1.05,
+    },
+    {
+        "id": "baike_baidu",
+        "driver": "json_map",
+        "url_template": "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json&appid=379020&bk_key={lemma}",
+        "domains": ["general", "ai", "code", "science"],
+        "langs": ["zh"],
+        "priority": 1.05,
+        "use_lemma_query": True,
+        "json_fields": {"title": "title", "url": "url", "content": "abstract", "desc": "desc", "title_suffix": " — 百度百科"},
+    },
+    {
+        "id": "wikipedia",
+        "driver": "json_map",
+        "url_template": "https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit={max_results}&srsearch={query}",
+        "domains": ["general", "science"],
+        "langs": ["*"],
+        "priority": 1.08,
+        "json_items_path": "query.search",
+        "json_fields": {"title": "title", "content": "snippet", "wiki_lang_url": "true"},
+    },
+    {
+        "id": "arxiv",
+        "driver": "atom",
+        "url_template": "https://export.arxiv.org/api/query?search_query=all:{ascii_query}&start=0&max_results={max_results}",
+        "domains": ["science", "ai"],
+        "langs": ["*"],
+        "priority": 1.15,
+        "use_ascii_query": True,
+    },
+    {
+        "id": "huggingface",
+        "driver": "json_map",
+        "url_template": "https://huggingface.co/api/models?search={ascii_query}&limit={max_results}",
+        "domains": ["ai"],
+        "langs": ["*"],
+        "priority": 1.20,
+        "use_ascii_query": True,
+        "json_fields": {"title": "id", "url_prefix": "https://huggingface.co/", "content": "pipeline_tag", "title_suffix": " — HuggingFace"},
+    },
+    {
+        "id": "github",
+        "driver": "json_map",
+        "url_template": "https://api.github.com/search/repositories?q={ascii_query}&per_page={max_results}",
+        "domains": ["code", "ai"],
+        "langs": ["*"],
+        "priority": 1.12,
+        "use_ascii_query": True,
+        "json_items_path": "items",
+        "json_fields": {"title": "full_name", "url": "html_url", "content": "description", "title_suffix": " (GitHub)"},
+        "headers": {"Accept": "application/vnd.github+json"},
+    },
+    {
+        "id": "hn_algolia",
+        "driver": "json_map",
+        "url_template": "https://hn.algolia.com/api/v1/search?query={ascii_query}&hitsPerPage={max_results}",
+        "domains": ["code", "ai", "general"],
+        "langs": ["*"],
+        "priority": 0.96,
+        "use_ascii_query": True,
+        "json_items_path": "hits",
+        "json_fields": {"title": "title", "url": "url", "content": "story_text"},
+    },
+)
+
+
+def _json_extract_path(obj: Any, dot_path: str) -> Any:
+    cur = obj
+    for part in [p for p in (dot_path or "").split(".") if p]:
+        if isinstance(cur, dict):
+            cur = cur.get(part)
+        else:
+            return None
+    return cur
+
+
+class GenericSpecSearchProvider(BaseSearchProvider):
+    """Universal 4-driver executor (rss / atom / json_map / html_links) for any declarative WebSourceSpec."""
+
+    _HTML_A_RE = re.compile(r'<a[^>]+href="(https?://[^"]+)"[^>]*>([\s\S]*?)</a>', re.IGNORECASE)
+
+    def __init__(self, spec: WebSourceSpec, timeout_s: float = 3.2) -> None:
+        self.spec = spec
+        self.timeout_s = float(timeout_s)
+
+    def build_url(self, query: str, lang: str = "en", max_results: int = 4) -> str:
+        ascii_q = _extract_ascii_entity_query(query) or query
+        lemma_q = BaiduBaikeAPIProvider.extract_lemma_key(query) or query
+        hl, gl, ceid = GoogleNewsRSSProvider._LOCALE_MAP.get(lang, GoogleNewsRSSProvider._LOCALE_MAP["en"])
+        return self.spec.url_template.format(
+            query=urllib.parse.quote(query),
+            ascii_query=urllib.parse.quote(ascii_q),
+            lemma=urllib.parse.quote(lemma_q),
+            lang=re.sub(r"[^a-z\-]", "", (lang or "en").lower()) or "en",
+            gnews_hl=urllib.parse.quote(hl),
+            gnews_gl=urllib.parse.quote(gl),
+            gnews_ceid=urllib.parse.quote(ceid),
+            max_results=max(1, min(10, int(max_results))),
+        )
+
+    def parse_response(self, raw: bytes, lang: str = "en", max_results: int = 4) -> List[SearchSnippet]:
+        drv = self.spec.driver
+        if drv == "rss":
+            return BingRSSProvider.parse_rss(raw, max_results=max_results)
+        if drv == "atom":
+            return ArxivAPIProvider.parse_atom(raw, max_results=max_results)
+        if drv == "json_map":
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            items = _json_extract_path(payload, self.spec.json_items_path) if self.spec.json_items_path else payload
+            if isinstance(items, dict):
+                items = [items]
+            if not isinstance(items, list):
+                return []
+            jf = self.spec.json_fields
+            out: List[SearchSnippet] = []
+            for row in items[:max_results]:
+                if not isinstance(row, dict):
+                    continue
+                t_val = _strip_html_tags(str(row.get(jf.get("title", "title")) or ""))
+                if not t_val:
+                    continue
+                if jf.get("wiki_lang_url") == "true":
+                    u_val = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(t_val.replace(' ', '_'))}"
+                    t_val = f"{t_val} — Wikipedia ({lang})"
+                elif jf.get("url_prefix"):
+                    u_val = jf["url_prefix"] + t_val
+                else:
+                    u_val = _unwrap_redirect_url(str(row.get(jf.get("url", "url")) or ""))
+                    if u_val.startswith("http://baike.baidu.com/"):
+                        u_val = "https://" + u_val[len("http://") :]
+                if not u_val:
+                    continue
+                c_val = _strip_html_tags(str(row.get(jf.get("content", "content")) or ""))
+                d_key = jf.get("desc")
+                if d_key and row.get(d_key):
+                    d_val = _strip_html_tags(str(row.get(d_key) or ""))
+                    c_val = f"{d_val}：{c_val}" if c_val else d_val
+                title_final = t_val + jf.get("title_suffix", "")
+                out.append(SearchSnippet(title=title_final, url=u_val, content=c_val[:480]))
+            return out
+        if drv == "html_links":
+            body = raw.decode("utf-8", errors="replace")
+            out = []
+            for href, label in self._HTML_A_RE.findall(body)[:max_results]:
+                t_clean = _strip_html_tags(label)
+                u_clean = _unwrap_redirect_url(html.unescape(href).strip())
+                if t_clean and u_clean:
+                    out.append(SearchSnippet(title=t_clean, url=u_clean, content=t_clean))
+            return out
+        raise ValueError(f"Unsupported declarative web driver: {drv!r}")
+
+    def _fetch_sync(self, query: str, max_results: int, lang: str = "en") -> List[SearchSnippet]:
+        url = self.build_url(query, lang=lang, max_results=max_results)
+        validate_outbound_url(url, allow_private=False, resolve_dns=True)
+        headers = {"User-Agent": "ModelBank/2.1 (+https://modelbank.ai)"}
+        headers.update(self.spec.headers)
+        opener = make_safe_urllib_opener(allow_private=False, block_redirects=False)
+        req = urllib.request.Request(url, headers=headers)
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                raise RuntimeError(f"{self.spec.id} HTTP {resp.status}")
+            raw = resp.read(_MAX_WEB_RESP_BYTES + 1)
+            if len(raw) > _MAX_WEB_RESP_BYTES:
+                raise ValueError(f"{self.spec.id} response too large")
+        return self.parse_response(raw, lang=lang, max_results=max_results)
+
+    async def search(
+        self, query: str, max_results: int = 4, lang: str = "en"
+    ) -> List[SearchSnippet]:
+        return await asyncio.to_thread(self._fetch_sync, query, max_results, lang)
+
+
+def load_web_source_specs(data_dir: Optional[str] = None) -> List[WebSourceSpec]:
+    """Load default declarative sources merged with hot-pluggable user JSON manifests (`web_sources.json` & `web_sources.d/*.json`)."""
+    merged: Dict[str, WebSourceSpec] = {
+        d["id"]: WebSourceSpec.from_dict(d) for d in DEFAULT_WEB_SOURCE_MANIFEST
+    }
+    search_roots: List[pathlib.Path] = []
+    if data_dir:
+        search_roots.append(pathlib.Path(data_dir).expanduser())
+    home_mb = pathlib.Path.home() / ".modelbank"
+    if not search_roots or home_mb != search_roots[0]:
+        search_roots.append(home_mb)
+
+    for root in search_roots:
+        files: List[pathlib.Path] = []
+        single = root / "web_sources.json"
+        if single.is_file():
+            files.append(single)
+        drop_dir = root / "web_sources.d"
+        if drop_dir.is_dir():
+            files.extend(sorted(drop_dir.glob("*.json")))
+        for fp in files:
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+                entries = raw if isinstance(raw, list) else (raw.get("sources") if isinstance(raw, dict) else [])
+                for item in entries or []:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    sid = str(item["id"]).strip()
+                    if item.get("enabled") is False and sid in merged:
+                        merged[sid].enabled = False
+                    elif item.get("url_template"):
+                        merged[sid] = WebSourceSpec.from_dict(item)
+            except Exception:
+                continue
+
+    return [s for s in merged.values() if s.enabled]
+
+
+@dataclass
+class SourceHealthState:
+    """Live per-source EWMA health & latency tracker for self-healing zero-config routing."""
+
+    success_ewma: float = 0.85
+    latency_ewma_ms: float = 750.0
+    empty_ewma: float = 0.15
+    consec_failures: int = 0
+    backoff_until: float = 0.0
+    total_calls: int = 0
+    total_ok: int = 0
+
+    def record_ok(self, latency_ms: float, got_hits: bool) -> None:
+        self.total_calls += 1
+        self.total_ok += 1
+        self.consec_failures = 0
+        self.backoff_until = 0.0
+        self.success_ewma = 0.75 * self.success_ewma + 0.25 * 1.0
+        self.latency_ewma_ms = 0.70 * self.latency_ewma_ms + 0.30 * max(10.0, float(latency_ms))
+        self.empty_ewma = 0.75 * self.empty_ewma + 0.25 * (0.0 if got_hits else 1.0)
+
+    def record_failure(self, base_cooldown_s: float = 30.0) -> None:
+        self.total_calls += 1
+        self.consec_failures += 1
+        self.success_ewma = 0.75 * self.success_ewma
+        delay = min(600.0, float(base_cooldown_s) * (2.0 ** min(self.consec_failures - 1, 4)))
+        self.backoff_until = time.monotonic() + delay
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "success_ewma": round(self.success_ewma, 3),
+            "latency_ewma_ms": round(self.latency_ewma_ms, 1),
+            "empty_ewma": round(self.empty_ewma, 3),
+            "consec_failures": self.consec_failures,
+            "cooling_down": self.backoff_until > time.monotonic(),
+            "total_calls": self.total_calls,
+            "total_ok": self.total_ok,
+        }
+
+
+def _detect_query_lang_and_domain(query: str) -> Tuple[str, str]:
+    q = (query or "").strip()
+    if re.search(r"[\u3040-\u30ff]", q):
+        lang = "ja"
+    elif re.search(r"[\uac00-\ud7af]", q):
+        lang = "ko"
+    elif re.search(r"[\u4e00-\u9fff]", q):
+        lang = "zh"
+    elif re.search(r"[\u0400-\u04ff]", q):
+        lang = "ru"
+    elif re.search(r"[\u0600-\u06ff]", q):
+        lang = "ar"
+    else:
+        lang = "en"
+
+    if _OMNI_AI_MODEL_RE.search(q):
+        domain = "ai"
+    elif _OMNI_SCIENCE_RE.search(q):
+        domain = "science"
+    elif _OMNI_CODE_DEV_RE.search(q):
+        domain = "code"
+    else:
+        domain = "general"
+    return lang, domain
+
+
 def _extract_ascii_entity_query(query: str) -> str:
     """Extract ASCII model/repo/tech identifiers from multilingual queries for HF/GitHub/arXiv/HN APIs."""
     tokens = re.findall(r"[A-Za-z][A-Za-z0-9._/\-]{1,40}", query or "")
@@ -1449,14 +1795,14 @@ def classify_omni_query(query: str, region_mode: str = "global") -> Tuple[str, L
 
 
 class OmniZeroKeySearchProvider(BaseSearchProvider):
-    """ModelBank self-built Zero-API-Key federated 11-source global + China-direct live knowledge engine.
+    """ModelBank self-built Zero-API-Key Self-Healing Dynamic Source Mesh (Declarative JSON + EWMA Hedged Router).
 
-    Requires ZERO commercial API keys, ZERO VPN in Mainland China, and ZERO MCP configuration:
-    routes queries across up to 4 parallel public open knowledge endpoints (`cn.bing.com` RSS,
-    Baidu Baike OpenAPI, Bing Web/News RSS, Localized Google News RSS, DuckDuckGo Lite,
-    Multilingual Wikipedia, arXiv, Hacker News Algolia, GitHub Public API, HuggingFace Hub API),
-    maintains per-provider cooldowns so blocked sources never stall fast hits, and fuses results
-    via Reciprocal Rank Fusion (RRF) with redirect unwrapping & title-overlap dedup.
+    Zero hardcoded China/Global walls, zero commercial API keys, zero MCP required:
+      - Loads declarative `WebSourceSpec` adapters from defaults + hot-pluggable `web_sources.json` / `web_sources.d/*.json`
+      - Continuously scores every source via live EWMA `(success_rate, latency_ms, non_empty_rate)` with
+        exponential backoff & automatic recovery probing (adapts seamlessly when VPN toggles or upstream URLs break!)
+      - Uses hedged fan-out (primary top-2 immediately; hedges backup #3/#4 after `hedge_delay_s` if needed)
+      - Fuses results with Reciprocal Rank Fusion (RRF), redirect unwrapping, and title-Jaccard dedup.
     """
 
     def __init__(
@@ -1464,31 +1810,97 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
         timeout_s: float = 4.5,
         providers: Optional[Dict[str, BaseSearchProvider]] = None,
         region_mode: str = "global",
-        provider_cooldown_s: float = 60.0,
+        provider_cooldown_s: float = 30.0,
+        data_dir: Optional[str] = None,
+        specs: Optional[Sequence[WebSourceSpec]] = None,
+        hedge_delay_s: float = 0.35,
     ) -> None:
         self.timeout_s = float(timeout_s)
         self.region_mode = region_mode if region_mode in ("global", "china_direct") else "global"
         self.provider_cooldown_s = float(provider_cooldown_s)
-        self._provider_failures: Dict[str, int] = {}
-        self._provider_cooldown_until: Dict[str, float] = {}
+        self.data_dir = data_dir
+        self.hedge_delay_s = float(hedge_delay_s)
+        self._health: Dict[str, SourceHealthState] = {}
+        self._custom_providers = providers is not None
+        self.specs: Dict[str, WebSourceSpec] = {}
+        self.providers: Dict[str, BaseSearchProvider] = {}
+        if providers is not None:
+            self.providers = dict(providers)
+            for pid in self.providers:
+                self._health[pid] = SourceHealthState()
+        else:
+            self.reload_sources(specs=specs)
+
+    def reload_sources(self, specs: Optional[Sequence[WebSourceSpec]] = None) -> int:
+        """Hot-reload declarative web source specs from disk (zero app restart required!)."""
+        loaded = list(specs) if specs is not None else load_web_source_specs(self.data_dir)
         sub_t = max(0.05, min(3.4, self.timeout_s * 0.82))
-        self.providers: Dict[str, BaseSearchProvider] = providers or {
-            "bing_rss": BingRSSProvider(timeout_s=sub_t),
-            "cn_bing_rss": CNBingRSSProvider(timeout_s=sub_t),
-            "bing_news": BingNewsRSSProvider(timeout_s=sub_t),
-            "google_news": GoogleNewsRSSProvider(lang="en", timeout_s=sub_t),
-            "ddg_lite": DuckDuckGoLiteProvider(timeout_s=sub_t),
-            "wikipedia": WikipediaAPIProvider(lang="en", timeout_s=sub_t),
-            "baike_baidu": BaiduBaikeAPIProvider(timeout_s=sub_t),
-            "arxiv": ArxivAPIProvider(timeout_s=sub_t),
-            "hn_algolia": HackerNewsAlgoliaProvider(timeout_s=sub_t),
-            "github": GitHubRepoAPIProvider(timeout_s=sub_t),
-            "huggingface": HuggingFaceHubAPIProvider(timeout_s=sub_t),
-        }
+        new_specs: Dict[str, WebSourceSpec] = {}
+        new_provs: Dict[str, BaseSearchProvider] = {}
+        for sp in loaded:
+            if not sp.enabled:
+                continue
+            new_specs[sp.id] = sp
+            new_provs[sp.id] = GenericSpecSearchProvider(sp, timeout_s=sub_t)
+            self._health.setdefault(sp.id, SourceHealthState())
+        self.specs = new_specs
+        self.providers = new_provs
+        return len(self.providers)
 
     def set_region_mode(self, mode: str) -> None:
         if mode in ("global", "china_direct"):
             self.region_mode = mode
+            if mode == "china_direct":
+                # Softly seed initial EWMA prior (never hard-locks; VPN toggle recovers automatically!)
+                now = time.monotonic()
+                for blocked_id in ("google_news", "wikipedia", "huggingface", "ddg_lite"):
+                    if blocked_id in self._health and self._health[blocked_id].total_calls == 0:
+                        self._health[blocked_id].backoff_until = now + self.provider_cooldown_s
+
+    def get_source_health(self) -> Dict[str, Dict[str, Any]]:
+        return {sid: st.to_dict() for sid, st in sorted(self._health.items())}
+
+    def _rank_candidates(self, query: str) -> Tuple[str, List[str]]:
+        lang, domain = _detect_query_lang_and_domain(query)
+        now = time.monotonic()
+
+        if self._custom_providers:
+            _, legacy = classify_omni_query(query, region_mode=self.region_mode)
+            pool = [n for n in legacy if n in self.providers]
+            if not pool:
+                pool = list(self.providers.keys())
+            ready = [n for n in pool if self._health.setdefault(n, SourceHealthState()).backoff_until <= now]
+            return lang, (ready or pool)[:4]
+
+        scored: List[Tuple[float, str]] = []
+        cooling: List[Tuple[float, str]] = []
+        for sid, sp in self.specs.items():
+            if sid not in self.providers:
+                continue
+            st = self._health.setdefault(sid, SourceHealthState())
+            dom_fit = 1.25 if domain in sp.domains else (0.75 if "general" in sp.domains else 0.35)
+            lang_fit = 1.25 if lang in sp.langs else (0.95 if "*" in sp.langs else 0.25)
+            if lang == "zh" and sid in ("cn_bing_rss", "baike_baidu"):
+                lang_fit *= 1.15
+            health_score = (
+                sp.priority
+                * dom_fit
+                * lang_fit
+                * max(0.08, st.success_ewma)
+                * (1.0 - 0.45 * st.empty_ewma)
+                / (1.0 + st.latency_ewma_ms / 1500.0)
+            )
+            if st.backoff_until <= now:
+                scored.append((health_score, sid))
+            else:
+                cooling.append((health_score, sid))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        chosen = [sid for _, sid in scored[:4]]
+        if not chosen and cooling:
+            cooling.sort(key=lambda x: x[0], reverse=True)
+            chosen = [sid for _, sid in cooling[:2]]
+        return lang, chosen
 
     @staticmethod
     def fuse_rrf(
@@ -1518,7 +1930,6 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
                 if not key:
                     continue
                 t_toks = _title_tokens(s.title)
-                # Merge opaque Google News / duplicate syndicated stories sharing >= 0.72 title overlap
                 if key not in best_snip and len(t_toks) >= 3:
                     for existing_key, ex_toks in title_toks_by_key.items():
                         if len(ex_toks) >= 3:
@@ -1536,7 +1947,6 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
                 if prev is None:
                     best_snip[key] = s
                 else:
-                    # Prefer direct publisher URL over opaque news.google.com redirect, or richer snippet
                     prev_opaque = "news.google.com/rss/articles/" in (prev.url or "")
                     cur_opaque = "news.google.com/rss/articles/" in (s.url or "")
                     if (prev_opaque and not cur_opaque) or (
@@ -1544,7 +1954,6 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
                     ):
                         best_snip[key] = s
 
-        # Boost stories corroborated by >=2 independent sources
         for key, srcs in source_sets.items():
             if len(srcs) >= 2:
                 scores[key] += 0.015 * float(len(srcs) - 1)
@@ -1553,48 +1962,62 @@ class OmniZeroKeySearchProvider(BaseSearchProvider):
         return [best_snip[u] for u in ordered[:max_results]]
 
     async def search(self, query: str, max_results: int = 5) -> List[SearchSnippet]:
-        wiki_lang, selected = classify_omni_query(query, region_mode=self.region_mode)
-        now = time.monotonic()
-        active_names = [
-            n
-            for n in selected
-            if n in self.providers and self._provider_cooldown_until.get(n, 0.0) <= now
-        ]
-        if not active_names:
-            # All preferred sources cooling down or custom mock dict -> fall back to any available providers
-            active_names = [n for n in selected if n in self.providers] or list(self.providers.keys())[:3]
+        wiki_lang, active_names = self._rank_candidates(query)
         per_src_cap = max(2, min(4, max_results))
         sub_timeout = max(0.05, min(3.4, self.timeout_s * 0.85))
-
         ascii_q = _extract_ascii_entity_query(query)
 
         async def _call_one(name: str) -> Tuple[str, List[SearchSnippet]]:
             prov = self.providers[name]
-            sub_q = ascii_q if (name in ("huggingface", "github", "arxiv", "hn_algolia") and ascii_q) else query
-            if name == "wikipedia" and isinstance(prov, WikipediaAPIProvider):
-                coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
-            elif name == "google_news" and isinstance(prov, GoogleNewsRSSProvider):
-                coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
-            else:
-                coro = prov.search(sub_q, max_results=per_src_cap)
-            res = await asyncio.wait_for(coro, timeout=sub_timeout)
-            return name, list(res or [])
+            t0 = time.perf_counter()
+            try:
+                if isinstance(prov, GenericSpecSearchProvider):
+                    coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
+                elif name == "wikipedia" and isinstance(prov, WikipediaAPIProvider):
+                    coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
+                elif name == "google_news" and isinstance(prov, GoogleNewsRSSProvider):
+                    coro = prov.search(query, max_results=per_src_cap, lang=wiki_lang)
+                else:
+                    sub_q = ascii_q if (name in ("huggingface", "github", "arxiv", "hn_algolia") and ascii_q) else query
+                    coro = prov.search(sub_q, max_results=per_src_cap)
+                res = list(await asyncio.wait_for(coro, timeout=sub_timeout) or [])
+                self._health.setdefault(name, SourceHealthState()).record_ok(
+                    (time.perf_counter() - t0) * 1000.0, got_hits=len(res) > 0
+                )
+                return name, res
+            except Exception:
+                self._health.setdefault(name, SourceHealthState()).record_failure(self.provider_cooldown_s)
+                raise
 
-        raw_outcomes = await asyncio.gather(
-            *(_call_one(n) for n in active_names), return_exceptions=True
-        )
+        # Hedged fan-out: launch primary top-2 first; hedge backup #3/#4 after hedge_delay_s if needed!
+        primary = active_names[:2]
+        backups = active_names[2:4]
         ok_lists: List[Tuple[str, List[SearchSnippet]]] = []
         errors: List[str] = []
-        for name, outcome in zip(active_names, raw_outcomes):
+
+        prim_tasks = [asyncio.create_task(_call_one(n)) for n in primary]
+        hedge_tasks: List[asyncio.Task] = []
+
+        if backups and self.hedge_delay_s > 0.0:
+            done_p, pending_p = await asyncio.wait(prim_tasks, timeout=self.hedge_delay_s)
+            early_hits = 0
+            for t in done_p:
+                if not t.cancelled() and t.exception() is None:
+                    _, items = t.result()
+                    early_hits += len(items)
+            if pending_p or early_hits < max_results:
+                hedge_tasks = [asyncio.create_task(_call_one(n)) for n in backups]
+        elif backups:
+            hedge_tasks = [asyncio.create_task(_call_one(n)) for n in backups]
+
+        all_tasks = prim_tasks + hedge_tasks
+        all_names = primary + (backups if hedge_tasks else [])
+        raw_outcomes = await asyncio.gather(*all_tasks, return_exceptions=True)
+
+        for name, outcome in zip(all_names, raw_outcomes):
             if isinstance(outcome, BaseException):
                 errors.append(f"{name}:{type(outcome).__name__}")
-                cnt = self._provider_failures.get(name, 0) + 1
-                self._provider_failures[name] = cnt
-                if cnt >= 2:
-                    self._provider_cooldown_until[name] = time.monotonic() + self.provider_cooldown_s
             else:
-                self._provider_failures[name] = 0
-                self._provider_cooldown_until.pop(name, None)
                 ok_lists.append(outcome)
 
         if not ok_lists:
@@ -1650,7 +2073,10 @@ class CrashProofWebGateway:
                 allow_private=config.allow_private_backends,
             )
         else:
-            self.provider = OmniZeroKeySearchProvider(timeout_s=config.web_timeout_s)
+            self.provider = OmniZeroKeySearchProvider(
+                timeout_s=config.web_timeout_s,
+                data_dir=config.data_dir,
+            )
         self.redactor = redactor or PIISecretRedactor()
         self.neural_classifier = WebGuardNeuralClassifier()
         if sanitizer is not None:
@@ -2164,10 +2590,16 @@ class CrashProofWebGateway:
         )
 
     def get_metrics(self) -> Dict[str, Any]:
+        source_health = (
+            self.provider.get_source_health()
+            if isinstance(self.provider, OmniZeroKeySearchProvider)
+            else {}
+        )
         return {
             "circuit_state": self.circuit_state,
             "region_mode": self.region_mode,
             "neural_guard_active": bool(self.sanitizer.neural_guard is not None),
+            "source_health": source_health,
             "failure_count": self._failure_count,
             "last_error": self._last_error,
             "total_requests": self.total_requests,
