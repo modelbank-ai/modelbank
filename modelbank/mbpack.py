@@ -384,9 +384,37 @@ def _validate_safe_pack_path(pack_dir: Union[str, Path]) -> Path:
     return resolved
 
 
+_OPEN_RDONLY_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Cross-platform positioned read (uses os.pread on POSIX and lseek+read on Windows)."""
+    if size <= 0:
+        return b""
+    chunks: List[bytes] = []
+    remaining = int(size)
+    if hasattr(os, "pread"):
+        pos = int(offset)
+        while remaining > 0:
+            buf = os.pread(fd, remaining, pos)
+            if not buf:
+                break
+            chunks.append(buf)
+            pos += len(buf)
+            remaining -= len(buf)
+        return b"".join(chunks)
+    os.lseek(fd, int(offset), os.SEEK_SET)
+    while remaining > 0:
+        buf = os.read(fd, remaining)
+        if not buf:
+            break
+        chunks.append(buf)
+        remaining -= len(buf)
+    return b"".join(chunks)
+
+
 def _read_file_bounded_nofollow(path: Path, max_bytes: int) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
+    fd = os.open(str(path), _OPEN_RDONLY_FLAGS)
     try:
         st = os.fstat(fd)
         if st.st_size > max_bytes:
@@ -407,8 +435,7 @@ def _read_file_bounded_nofollow(path: Path, max_bytes: int) -> bytes:
 
 
 def _sha256_file_nofollow_with_stat(path: Path) -> Tuple[str, Tuple[int, int, int, int]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
+    fd = os.open(str(path), _OPEN_RDONLY_FLAGS)
     h = hashlib.sha256()
     try:
         st_before = os.fstat(fd)
@@ -632,8 +659,7 @@ class VectorsSQ8Reader:
         expected_stat: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         self.path = Path(path)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        self._fd = os.open(str(self.path), flags)
+        self._fd = os.open(str(self.path), _OPEN_RDONLY_FLAGS)
         self._mm: Optional[mmap.mmap] = None
         self._np_q: Any = None
         self._np_scales: Any = None
@@ -645,7 +671,7 @@ class VectorsSQ8Reader:
                 raise ValueError("TOCTOU violation: vectors.sq8 changed between SHA-256 audit and open")
             if st.st_size < MBSQ_HEADER_SIZE:
                 raise ValueError(f"Truncated MBSQ file: {st.st_size} < {MBSQ_HEADER_SIZE}")
-            hdr = os.pread(self._fd, MBSQ_HEADER_SIZE, 0)
+            hdr = _pread_exact(self._fd, MBSQ_HEADER_SIZE, 0)
             magic, ver, scale_mode, dim, count, enc_hash = MBSQ_HEADER_STRUCT.unpack(hdr)
             if magic != MBSQ_MAGIC:
                 raise ValueError(f"Invalid MBSQ magic: {magic!r}")
@@ -829,8 +855,7 @@ class PackBloomFilter:
     @classmethod
     def load(cls, path: Union[str, Path], expected_stat: Optional[Tuple[int, int, int, int]] = None) -> "PackBloomFilter":
         p = Path(path)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(p), flags)
+        fd = os.open(str(p), _OPEN_RDONLY_FLAGS)
         try:
             st = os.fstat(fd)
             sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -838,7 +863,7 @@ class PackBloomFilter:
                 raise ValueError("TOCTOU violation: route.bloom changed between SHA-256 audit and load")
             if st.st_size < MBBF_HEADER_SIZE or st.st_size > MAX_MANIFEST_BYTES:
                 raise ValueError(f"Invalid MBBF route.bloom size: {st.st_size}")
-            raw = os.pread(fd, st.st_size, 0)
+            raw = _pread_exact(fd, st.st_size, 0)
             magic, ver, k_h, n_bits = MBBF_HEADER_STRUCT.unpack_from(raw, 0)
             if magic != MBBF_MAGIC or ver != MBBF_VERSION:
                 raise ValueError(f"Invalid MBBF header: magic={magic!r} ver={ver}")
@@ -907,8 +932,7 @@ class VectorsBQ1Reader:
         expected_stat: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         self.path = Path(path)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        self._fd = os.open(str(self.path), flags)
+        self._fd = os.open(str(self.path), _OPEN_RDONLY_FLAGS)
         self._mm: Optional[mmap.mmap] = None
         try:
             st = os.fstat(self._fd)
@@ -917,7 +941,7 @@ class VectorsBQ1Reader:
                 raise ValueError("TOCTOU violation: vectors.bq1 changed between SHA-256 audit and open")
             if st.st_size < MBBQ_HEADER_SIZE:
                 raise ValueError(f"Truncated MBBQ file: {st.st_size} < {MBBQ_HEADER_SIZE}")
-            hdr = os.pread(self._fd, MBBQ_HEADER_SIZE, 0)
+            hdr = _pread_exact(self._fd, MBBQ_HEADER_SIZE, 0)
             magic, ver, _res, dim, count, enc_hash = MBBQ_HEADER_STRUCT.unpack(hdr)
             if magic != MBBQ_MAGIC or ver != MBBQ_VERSION:
                 raise ValueError(f"Invalid MBBQ header: magic={magic!r} ver={ver}")

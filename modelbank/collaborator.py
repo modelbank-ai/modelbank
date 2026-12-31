@@ -205,8 +205,13 @@ _ISOLATED_PY_BOOTSTRAP = r"""
 import os as _os
 import sys as _sys
 
-_SANDBOX_ROOT = _os.path.realpath(_sys.argv[1])
-_TARGET_SCRIPT = _os.path.realpath(_sys.argv[2])
+_SANDBOX_ROOT = _os.path.normcase(_os.path.realpath(_sys.argv[1]))
+_TARGET_SCRIPT = _os.path.normcase(_os.path.realpath(_sys.argv[2]))
+_ALLOWED_PREFIXES = tuple(
+    _os.path.normcase(_os.path.realpath(p)) + _os.sep
+    for p in (_sys.base_prefix, _sys.prefix)
+    if p
+)
 
 try:
     import resource as _res
@@ -229,6 +234,7 @@ _BLOCKED_EVENTS = frozenset({
     "subprocess.Popen", "socket.connect", "socket.bind", "socket.getaddrinfo",
     "socket.create_connection", "urllib.Request", "http.client.connect",
     "ctypes.dlopen", "ctypes.dlsym", "shutil.rmtree", "shutil.copyfile",
+    "os.startfile", "winreg.OpenKey", "winreg.CreateKey", "winreg.SetValue",
 })
 
 def _mb_audit_hook(event, args):
@@ -245,13 +251,12 @@ def _mb_audit_hook(event, args):
         mode_arg = str(raw_mode or "r")
         if isinstance(path_arg, (str, bytes)):
             p_str = path_arg.decode("utf-8", errors="ignore") if isinstance(path_arg, bytes) else path_arg
-            rp = _os.path.realpath(p_str)
+            rp = _os.path.normcase(_os.path.realpath(p_str))
             if any(m in mode_arg for m in ("w", "a", "+", "x")):
                 raise PermissionError(f"Isolated verifier blocked write open: {p_str}")
             if not (rp == _TARGET_SCRIPT or rp.startswith(_SANDBOX_ROOT + _os.sep)):
                 # Allow stdlib .py/.pyc reads needed by imports inside Python prefix only
-                _pfx = _os.path.realpath(_sys.base_prefix)
-                if not rp.startswith(_pfx + _os.sep):
+                if not any(rp.startswith(pfx) for pfx in _ALLOWED_PREFIXES):
                     raise PermissionError(f"Isolated verifier blocked read outside sandbox: {p_str}")
 
 with open(_TARGET_SCRIPT, "r", encoding="utf-8") as _f:
@@ -291,10 +296,17 @@ def run_sandboxed_python_verify(
         with open(script, "w", encoding="utf-8") as f:
             f.write(combined)
         try:
+            safe_env = {"PYTHONDONTWRITEBYTECODE": "1"}
+            if os.name == "nt":
+                # Windows CPython requires SYSTEMROOT for CryptGenRandom during _Py_HashRandomization_Init
+                for _k in ("SYSTEMROOT", "WINDIR", "COMSPEC"):
+                    _v = os.environ.get(_k)
+                    if _v:
+                        safe_env[_k] = _v
             proc = subprocess.run(
                 [sys.executable, "-I", "-S", boot, td, script],
                 cwd=td,
-                env={"PYTHONDONTWRITEBYTECODE": "1"},
+                env=safe_env,
                 capture_output=True,
                 text=True,
                 timeout=max(0.5, min(15.0, float(timeout_s))),
