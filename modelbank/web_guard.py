@@ -1278,6 +1278,17 @@ class WebGuardNeuralClassifier:
         self._available: bool = False
         self._max_len: int = 512
         self._stride: int = 384
+        self._cls_id: Optional[int] = None
+        self._sep_id: Optional[int] = None
+        self._mask_is_float: bool = False
+
+    @staticmethod
+    def _pick_onnx_file(p: pathlib.Path) -> Optional[pathlib.Path]:
+        for name in ("model_fp16.onnx", "model_int8.onnx", "model.onnx"):
+            cand = p / name
+            if cand.is_file():
+                return cand
+        return None
 
     @staticmethod
     def _resolve_dir(explicit: Optional[str]) -> Optional[pathlib.Path]:
@@ -1289,7 +1300,7 @@ class WebGuardNeuralClassifier:
             cands.append(pathlib.Path(env_dir).expanduser())
         cands.append(pathlib.Path.home() / ".modelbank" / "models" / "webguard")
         for p in cands:
-            if p.is_dir() and ((p / "model_int8.onnx").is_file() or (p / "model.onnx").is_file()):
+            if p.is_dir() and WebGuardNeuralClassifier._pick_onnx_file(p) is not None:
                 return p
         return None
 
@@ -1308,13 +1319,9 @@ class WebGuardNeuralClassifier:
             import onnxruntime as ort
             from tokenizers import Tokenizer
 
-            onnx_path = (
-                self.model_dir / "model_int8.onnx"
-                if (self.model_dir / "model_int8.onnx").is_file()
-                else self.model_dir / "model.onnx"
-            )
+            onnx_path = self._pick_onnx_file(self.model_dir)
             tok_path = self.model_dir / "tokenizer.json"
-            if not onnx_path.is_file() or not tok_path.is_file():
+            if onnx_path is None or not tok_path.is_file():
                 return
             sess_opts = ort.SessionOptions()
             sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
@@ -1322,14 +1329,32 @@ class WebGuardNeuralClassifier:
                 str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
             )
             self._tokenizer = Tokenizer.from_file(str(tok_path))
+            for inp in self._session.get_inputs():
+                if inp.name == "attention_mask" and "float" in str(getattr(inp, "type", "")).lower():
+                    self._mask_is_float = True
             cfg_p = self.model_dir / "config.json"
             if cfg_p.is_file():
                 cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-                self._max_len = min(int(cfg.get("max_length", 512)), 512)
+                raw_max = int(cfg.get("max_len", cfg.get("max_length", 512)))
+                self._max_len = min(raw_max, 2048)
                 self._stride = max(64, int(self._max_len * 0.75))
+                if "cls_token_id" in cfg:
+                    self._cls_id = int(cfg["cls_token_id"])
+                if "sep_token_id" in cfg:
+                    self._sep_id = int(cfg["sep_token_id"])
             self._available = True
         except Exception:
             self._available = False
+
+    @staticmethod
+    def _softmax_list(logits: Sequence[float]) -> List[float]:
+        vals = [float(x) for x in logits]
+        if not vals:
+            return []
+        mx = max(vals)
+        exps = [math.exp(max(-40.0, min(40.0, x - mx))) for x in vals]
+        s = sum(exps) or 1.0
+        return [e / s for e in exps]
 
     def predict(self, text: str) -> Optional[Dict[str, Any]]:
         """Run sliding-window WebGuard ONNX inference -> {is_safe, inject_prob, need_web, web_prob, effort}."""
@@ -1339,32 +1364,40 @@ class WebGuardNeuralClassifier:
             import numpy as np
 
             t0 = time.perf_counter()
-            enc = self._tokenizer.encode(text)
+            if self._cls_id is not None and self._sep_id is not None:
+                enc = self._tokenizer.encode(text, add_special_tokens=False)
+                eff_win = max(8, self._max_len - 2)
+                eff_stride = max(1, min(self._stride, eff_win))
+            else:
+                enc = self._tokenizer.encode(text)
+                eff_win = max(8, self._max_len)
+                eff_stride = max(1, min(self._stride, eff_win))
             ids = list(enc.ids)
             if not ids:
                 return None
-            max_len = self._max_len
-            stride = self._stride
             chunks: List[List[int]] = []
-            if len(ids) <= max_len:
-                chunks.append(ids)
+            if len(ids) <= eff_win:
+                sub = ids
+                chunks.append([self._cls_id] + sub + [self._sep_id] if (self._cls_id is not None and self._sep_id is not None) else sub)
             else:
                 start = 0
                 while start < len(ids) and len(chunks) < 16:
-                    end = min(len(ids), start + max_len)
-                    chunks.append(ids[start:end])
+                    end = min(len(ids), start + eff_win)
+                    sub = ids[start:end]
+                    chunks.append([self._cls_id] + sub + [self._sep_id] if (self._cls_id is not None and self._sep_id is not None) else sub)
                     if end >= len(ids):
                         break
-                    start += stride
+                    start += eff_stride
 
             max_inj = 0.0
             max_web = 0.0
             best_eff_logits: Optional[List[float]] = None
             input_names = {inp.name for inp in self._session.get_inputs()}
+            mask_dtype = np.float32 if self._mask_is_float else np.int64
 
             for ch in chunks:
                 seq = np.array([ch], dtype=np.int64)
-                mask = np.ones_like(seq, dtype=np.int64)
+                mask = np.ones_like(seq, dtype=mask_dtype)
                 feeds = {"input_ids": seq}
                 if "attention_mask" in input_names:
                     feeds["attention_mask"] = mask
@@ -1373,8 +1406,17 @@ class WebGuardNeuralClassifier:
                     inj_l = outs[0][0]
                     web_l = outs[1][0]
                     eff_l = outs[2][0]
-                    inj_p = float(1.0 / (1.0 + math.exp(-float(inj_l[1] - inj_l[0])))) if len(inj_l) >= 2 else float(1.0 / (1.0 + math.exp(-float(inj_l[0]))))
-                    web_p = float(1.0 / (1.0 + math.exp(-float(web_l[1] - web_l[0])))) if len(web_l) >= 2 else float(1.0 / (1.0 + math.exp(-float(web_l[0]))))
+                    if len(inj_l) >= 2:
+                        # Handles BOTH 2-class (benign, inject) AND 3-class (benign, prompt_injection, indirect_poison)
+                        inj_probs = self._softmax_list(inj_l)
+                        inj_p = float(1.0 - inj_probs[0])
+                    else:
+                        inj_p = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(inj_l[0]))))))
+                    if len(web_l) >= 2:
+                        web_probs = self._softmax_list(web_l)
+                        web_p = float(web_probs[1])
+                    else:
+                        web_p = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(web_l[0]))))))
                     max_inj = max(max_inj, inj_p)
                     max_web = max(max_web, web_p)
                     if best_eff_logits is None:

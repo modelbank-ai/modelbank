@@ -60,6 +60,7 @@ from .evolve_loop import (
 from .mbpack import (
     MBPackRecord,
     MBPackRegistry,
+    PackExpertONNXBridge,
     audit_mbpack,
 )
 from .omni_experts import ExpertSpec, OmniExpertCoordinator
@@ -1182,14 +1183,20 @@ class ModelBankServer:
             cb_recovery_timeout_s=config.cb_recovery_timeout_s,
             allow_private_backends=config.allow_private_backends,
         )
+        self.pack_expert = PackExpertONNXBridge.auto_discover()
         self.collaborator = MultiExpertCollaborator(
             config=config,
             store=self.store,
             web_gateway=self.web_gateway,
+            candidate_scorer=(
+                self.pack_expert.score_candidate
+                if (self.pack_expert is not None and self.pack_expert.available)
+                else None
+            ),
         )
         self.runtime_manager = ManagedRuntimeManager()
         self.skills_hub = SkillCartridgeHub(config.data_dir)
-        self.pack_registry = MBPackRegistry(config.data_dir)
+        self.pack_registry = MBPackRegistry(config.data_dir, pack_expert=self.pack_expert)
         self.api_gateway = ExternalAPIGateway(config.data_dir)
         self._skills_lock: Optional[asyncio.Lock] = None
         self._packs_lock: Optional[asyncio.Lock] = None

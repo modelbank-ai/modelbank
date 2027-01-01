@@ -1996,27 +1996,56 @@ class PackExpertONNXBridge:
         self._sess: Any = None
         self._tok: Any = None
         self._cfg: Dict[str, Any] = {}
+        self._mask_is_float: bool = True
+        self._onnx_filename: str = ""
         try:
             import onnxruntime as ort  # type: ignore
             from tokenizers import Tokenizer  # type: ignore
 
             cfg_p = self.model_dir / "config.json"
             tok_p = self.model_dir / "tokenizer.json"
-            onnx_p = (
-                self.model_dir / "model_int8.onnx"
-                if (self.model_dir / "model_int8.onnx").exists()
-                else self.model_dir / "model.onnx"
-            )
-            if not (cfg_p.exists() and tok_p.exists() and onnx_p.exists()):
+            onnx_p = self._pick_onnx_file(self.model_dir)
+            if not (cfg_p.exists() and tok_p.exists() and onnx_p is not None):
                 raise FileNotFoundError(f"PackExpert ONNX files incomplete in {self.model_dir}")
             self._cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
             self._tok = Tokenizer.from_file(str(tok_p))
             opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             opts.intra_op_num_threads = max(1, int(intra_op_threads))
             self._sess = ort.InferenceSession(str(onnx_p), sess_options=opts, providers=["CPUExecutionProvider"])
+            self._onnx_filename = onnx_p.name
+            self._mask_is_float = False
+            for inp in self._sess.get_inputs():
+                if inp.name == "attention_mask" and "float" in str(getattr(inp, "type", "")).lower():
+                    self._mask_is_float = True
             self.available = True
         except Exception as exc:
             self.load_error = str(exc)
+
+    @staticmethod
+    def _pick_onnx_file(p: Path) -> Optional[Path]:
+        for name in ("model_fp16.onnx", "model_int8.onnx", "model.onnx"):
+            cand = p / name
+            if cand.is_file():
+                return cand
+        return None
+
+    @classmethod
+    def auto_discover(cls, explicit_dir: Optional[Union[str, Path]] = None, intra_op_threads: int = 4) -> Optional["PackExpertONNXBridge"]:
+        """Auto-discover optional local `ModelBank-PackExpert-Global` ONNX weights with zero mandatory deps."""
+        cands: List[Path] = []
+        if explicit_dir:
+            cands.append(Path(explicit_dir).expanduser())
+        env_dir = os.environ.get("MODELBANK_PACKEXPERT_DIR", "").strip()
+        if env_dir:
+            cands.append(Path(env_dir).expanduser())
+        cands.append(Path.home() / ".modelbank" / "models" / "packexpert")
+        for p in cands:
+            if p.is_dir() and (p / "config.json").is_file() and (p / "tokenizer.json").is_file() and cls._pick_onnx_file(p) is not None:
+                bridge = cls(p, intra_op_threads=intra_op_threads)
+                if bridge.available:
+                    return bridge
+        return None
 
     @staticmethod
     def pack_verifier_window(prompt: str, response: str, max_chars: int = 6000) -> str:
@@ -2036,25 +2065,58 @@ class PackExpertONNXBridge:
             a_tail = resp[split_pt:]
         return f"[PROMPT]\n{p_head}\n[REASONING_TAIL]\n{r_tail}\n[FINAL_ANSWER]\n{a_tail}"
 
-    def _run_text(self, text: str, max_len: int = 1024) -> Optional[Dict[str, List[float]]]:
-        if not self.available or self._sess is None or self._tok is None or _np is None:
+    def _run_batch_texts(self, texts: Sequence[str], max_len: int = 1024) -> Optional[List[Dict[str, List[float]]]]:
+        if not self.available or self._sess is None or self._tok is None or _np is None or not texts:
             return None
+        pad_id = int(self._cfg.get("pad_token_id", 0))
         cls_id = int(self._cfg.get("cls_token_id", 2))
         sep_id = int(self._cfg.get("sep_token_id", 1))
-        ids = self._tok.encode(text, add_special_tokens=False).ids[: max_len - 2]
-        seq = [cls_id] + ids + [sep_id]
-        ids_np = _np.asarray([seq], dtype=_np.int64)
-        mask_np = _np.ones_like(ids_np, dtype=_np.int64)
+        cap = max(8, min(int(max_len), int(self._cfg.get("max_len", 8192))) - 2)
+        seqs = [[cls_id] + self._tok.encode(t or "", add_special_tokens=False).ids[:cap] + [sep_id] for t in texts]
+        max_t = max(len(s) for s in seqs)
+        ids_np = _np.full((len(seqs), max_t), pad_id, dtype=_np.int64)
+        mask_dtype = _np.float32 if self._mask_is_float else _np.int64
+        mask_np = _np.zeros((len(seqs), max_t), dtype=mask_dtype)
+        for bi, s in enumerate(seqs):
+            ids_np[bi, : len(s)] = s
+            mask_np[bi, : len(s)] = 1.0 if self._mask_is_float else 1
         outs = self._sess.run(None, {"input_ids": ids_np, "attention_mask": mask_np})
         names = [o.name for o in self._sess.get_outputs()]
-        return {names[i]: outs[i][0].tolist() for i in range(len(names))}
+        pos_keys = ("admit_logits", "ttl_logits", "domain_logits", "verifier_logits")
+        results: List[Dict[str, List[float]]] = []
+        for bi in range(len(seqs)):
+            row: Dict[str, List[float]] = {}
+            for i, out_arr in enumerate(outs):
+                vals = out_arr[bi].tolist()
+                if not isinstance(vals, list):
+                    vals = [float(vals)]
+                else:
+                    vals = [float(v) for v in vals]
+                row[names[i]] = vals
+                if i < len(pos_keys) and pos_keys[i] not in row:
+                    row[pos_keys[i]] = vals
+            results.append(row)
+        return results
+
+    def _run_text(self, text: str, max_len: int = 1024) -> Optional[Dict[str, List[float]]]:
+        batch = self._run_batch_texts([text], max_len=max_len)
+        return batch[0] if batch else None
 
     @staticmethod
     def _softmax(logits: Sequence[float]) -> List[float]:
         mx = max(logits)
-        exps = [math.exp(x - mx) for x in logits]
+        exps = [math.exp(max(-40.0, min(40.0, x - mx))) for x in logits]
         s = sum(exps) or 1.0
         return [e / s for e in exps]
+
+    @staticmethod
+    def _prob_from_verifier(v_logits: Optional[Sequence[float]]) -> float:
+        if not v_logits:
+            return 0.5
+        if len(v_logits) == 1:
+            return float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(v_logits[0]))))))
+        probs = PackExpertONNXBridge._softmax(v_logits)
+        return float(probs[1])
 
     def classify_record(self, title: str, body: str) -> Dict[str, Any]:
         """Classify admission, TTL tier, and domain shard (falls back cleanly to heuristics)."""
@@ -2077,19 +2139,23 @@ class PackExpertONNXBridge:
             "domain": dom_labels[int(max(range(len(dom_p)), key=lambda i: dom_p[i]))],
         }
 
+    def rerank_evidence(self, query: str, evidences: Sequence[str], max_len: int = 1024) -> List[float]:
+        """Stage-2 Zero-VectorDB Cross-Encoder reranking over `[QUERY] ... [EVIDENCE] ...` pairs."""
+        if not evidences:
+            return []
+        pairs = [f"[QUERY] {(query or '').strip()[:600]}\n[EVIDENCE] {(ev or '').strip()[:2400]}" for ev in evidences]
+        batch = self._run_batch_texts(pairs, max_len=max_len)
+        if batch is None:
+            return [0.5] * len(evidences)
+        return [self._prob_from_verifier(row.get("verifier_logits")) for row in batch]
+
     def score_candidate(self, prompt: str, response: str) -> float:
         """Return Head-4 verified outcome probability in [0.0, 1.0] for offline Best-of-N selection."""
         packed = self.pack_verifier_window(prompt, response)
         res = self._run_text(packed, max_len=2048)
         if res is None:
             return 0.5
-        v_logits = res.get("verifier_logits")
-        if not v_logits:
-            return 0.5
-        if len(v_logits) == 1:
-            return float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, v_logits[0])))))
-        probs = self._softmax(v_logits)
-        return float(probs[1])
+        return self._prob_from_verifier(res.get("verifier_logits"))
 
 
 # ----------------------------------------------------------------------
@@ -2810,6 +2876,23 @@ class MBPackRegistry:
             hit.score = round(hit.score + 8.0 * rrf_scores.get(ck, 0.0), 6)
             fused.append(hit)
         fused.sort(key=lambda x: x.score, reverse=True)
+
+        # Stage-2 Zero-VectorDB Cross-Encoder Reranking when PackExpert-Global ONNX is attached
+        if self.pack_expert is not None and self.pack_expert.available and len(fused) > 1:
+            rerank_cap = min(len(fused), max(8, int(top_k) * 2), 16)
+            cands = fused[:rerank_cap]
+            try:
+                ev_texts = [f"{h.title}\n{h.body[:1200]}" for h in cands]
+                probs = self.pack_expert.rerank_evidence(text, ev_texts)
+                if len(probs) == len(cands):
+                    for h, p in zip(cands, probs):
+                        # Blend neural cross-encoder probability with Stage-1 lexical + freshness score
+                        h.score = round(float(h.score) * 0.35 + float(p) * 10.0 * max(0.35, float(h.freshness)), 6)
+                    cands.sort(key=lambda x: x.score, reverse=True)
+                    fused = cands + fused[rerank_cap:]
+            except Exception as exc:
+                logger.debug("PackExpert Stage-2 rerank skipped: %s", exc)
+
         final_hits = fused[: max(1, int(top_k))]
 
         evidence_xml = format_mbpack_evidence_xml(final_hits)
