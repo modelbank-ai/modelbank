@@ -3,11 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/modelbank-ai/modelbank/releases/latest"><img src="https://img.shields.io/badge/release-v2.0.0-09090B?style=flat-square" alt="v2.0.0" /></a>
+  <a href="https://github.com/modelbank-ai/modelbank/releases/latest"><img src="https://img.shields.io/badge/release-v2.0.1-09090B?style=flat-square" alt="v2.0.1" /></a>
+  <a href="https://github.com/modelbank-ai/modelbank/actions"><img src="https://img.shields.io/badge/CI-6%2F6%20Win%20%C2%B7%20macOS%20%C2%B7%20Linux-10B981?style=flat-square" alt="CI 6/6 Win macOS Linux" /></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-09090B?style=flat-square" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/dependencies-0%20(pure%20stdlib)-10B981?style=flat-square" alt="Zero dependencies" />
   <img src="https://img.shields.io/badge/python-3.9%E2%80%933.12-09090B?style=flat-square" alt="Python 3.9–3.12" />
-  <img src="https://img.shields.io/badge/tests-80%2F80%20passing-10B981?style=flat-square" alt="80/80 tests" />
+  <img src="https://img.shields.io/badge/tests-81%2F81%20passing-10B981?style=flat-square" alt="81/81 tests" />
 </p>
 
 <p align="center">
@@ -29,7 +30,7 @@
 | 🔌 **Plugs into every agent** | Share your local model as **OpenAI Chat**, **OpenAI Responses** and **Anthropic Messages** endpoints — 1-click snippets for OpenCode, Codex CLI, Claude Code, Cursor / Cline and Python. |
 | 🧠 **Gets smarter with use** | **`.mbpack` v1.0** portable temporal knowledge vaults (`modelbank pack distill` distills verified essence from any open model), 4-tier GPU + RAMDisk + CPU + NVMe memory fabric, single-flight coalescing and offline `K=2..8` execution-verified multi-expert search. |
 | 🛡️ **Safe by default** | **Zero-key self-healing federated web gateway** (China + Global EWMA hedged routing, zero commercial API keys), 1,833-language WebGuard anti-poisoning, PII redaction, ToolCall guard, SHA-256 pre-open `.mbpack` verification and hot-swappable Skill Cartridges isolated from `xhigh`. |
-| 🪶 **Zero dependencies** | Pure Python 3.9–3.12 standard library, SQLite WAL + FTS5 storage, no CDNs, no build step. **80/80** unit, security, protocol, `.mbpack` & chaos tests. |
+| 🪶 **Zero dependencies** | Pure Python 3.9–3.12 standard library, SQLite WAL + FTS5 storage, no CDNs, no build step. **81/81** unit, security, protocol, `.mbpack` & chaos tests verified across **6/6** Windows · macOS · Linux CI matrices. |
 
 ---
 
@@ -50,8 +51,8 @@ irm https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/instal
 ```
 
 ```bash
-# Any OS — universal wheel, zero third-party dependencies
-pip install --no-deps https://github.com/modelbank-ai/modelbank/releases/latest/download/modelbank-2.0.0-py3-none-any.whl
+# Any OS — direct install from GitHub tag, zero third-party dependencies
+pip install --no-deps "git+https://github.com/modelbank-ai/modelbank.git@v2.0.1"
 modelbank desktop          # open ModelBank Studio in a native app window
 modelbank doctor           # check Python, SQLite WAL + FTS5, RAMDisk and host watermarks
 ```
@@ -177,11 +178,11 @@ ModelBank Engine, `.mbpack` v1.0 knowledge cartridges, `WebGuard-Global`, and `P
 
 | Artifact | Status | What it is |
 | --- | --- | --- |
-| [**`ModelBank/ModelBank-MB1-Ultra`**](https://huggingface.co/ModelBank) | ⏳ final verification | Tuned 35B-total / 3B-active MoE core (`KL=0.0` sparse-STE merge, `160.3 tok/s`, 201 languages) in BF16 · 2D FP8 · Dynamic GGUF · Strata v3 |
-| **`ModelBank/ModelBank-WebGuard-Global`** | 🔜 staged for release | 140.5M / 42.2M active **1,833-language** firewall, web & effort router (`8.75 ms` CPU ONNX, `99.64%` indirect RAG shield, `100.0%` 55-lang benign) |
-| **`ModelBank/ModelBank-WebGuard-Nano`** | 🔜 staged for release | 49.83M ultra-light 10-language prompt-injection guard, web trigger & effort router (Pure JAX 0→1) |
-| **`ModelBank/ModelBank-PackExpert-Global`** | 🔜 staged for release | 1,833-language 4-head `.mbpack` curator (`admit`, 6-tier `ttl_tier`, 8-domain `domain_shard`) & Zero-VectorDB cross-encoder reranker |
-| **`ModelBank/ModelBank-Starter-Packs`** | 🔜 staged for release | Official Apache-2.0 `.mbpack` v1.0 starter vaults (`modelbank-engine-docs`, `open-swe-algorithms`, `open-math-reasoning`) |
+| [**`ModelBank/ModelBank-PackExpert-Global`**](https://huggingface.co/ModelBank/ModelBank-PackExpert-Global) | ✅ live (`v1.1.0`) | 1,833-language 4-head `.mbpack` curator (`99.73%` admit F1 · `92.75%` 6-tier TTL F1) & Zero-VectorDB cross-encoder reranker (**`4.0×` MS-MARCO Top-1 lift**, `270.41 MB` FP16 ONNX, `14.93 ms` CPU) |
+| [**`ModelBank/ModelBank-WebGuard-Global`**](https://huggingface.co/ModelBank/ModelBank-WebGuard-Global) | ✅ live | 140.5M / 42.2M active **1,833-language** firewall, web & effort router (`8.75 ms` CPU ONNX, `99.64%` indirect RAG shield, `100.0%` 55-lang benign) |
+| [**`ModelBank/ModelBank-WebGuard-Nano`**](https://huggingface.co/ModelBank/ModelBank-WebGuard-Nano) | ✅ live | 49.83M ultra-light 10-language prompt-injection guard, web trigger & effort router (Pure JAX 0→1 on Cloud TPU v6e-1) |
+| [**`ModelBank/ModelBank-Starter-Packs`**](https://huggingface.co/datasets/ModelBank/ModelBank-Starter-Packs) | ✅ live (`.mbpack v1.0`) | 3 SHA-256 audited Apache-2.0 starter vaults (`modelbank-engine-docs`, `open-swe-algorithms`, `open-math-reasoning` · 187 records · `< 10 MB` · `0 MB` GPU VRAM) |
+| [**`ModelBank/ModelBank-MB1-Ultra`**](https://huggingface.co/ModelBank) | 🔬 `v4.2` training (8/8 sweep gate) | Tuned 35B-total / 3B-active MoE flagship core (`KL=0.0` sparse-STE merge, `160+ tok/s`, 201 languages) in BF16 · 2D FP8 · Dynamic GGUF · Strata v3 — publishing upon passing strict 8/8 all-green sweep gate |
 | [**`maxhuangmax/Qwen4-35B-A3B-ApexRL-Max`**](https://huggingface.co/maxhuangmax/Qwen4-35B-A3B-ApexRL-Max) | ✅ live | 92.50% full AIME 2025 · 86.87% GPQA-Diamond · BF16 / FP8 / GGUF / Strata v3 |
 
 <p align="center">
@@ -205,13 +206,13 @@ modelbank serve --host 0.0.0.0 --port 8088 \
 `--backend-type` also accepts `vllm` and `llama.cpp`. Studio lives at `http://127.0.0.1:8088/` (or `/ui`).
 
 ```bash
-docker build -t modelbank:2.0.0 .
+docker build -t modelbank:2.0.1 .
 docker run -d --name modelbank -p 8088:8088 --shm-size=1g \
   -v $(pwd)/modelbank_data:/data \
   -e MODELBANK_BACKEND_URL=http://host.docker.internal:8000 \
   -e MODELBANK_MODEL=ModelBank/ModelBank-MB1-Ultra \
   -e MODELBANK_ADMIN_API_KEY=change-me-in-production \
-  modelbank:2.0.0
+  modelbank:2.0.1
 ```
 
 <details>
@@ -262,7 +263,7 @@ modelbank capsule-import --data-dir ./new_node_data --capsule ./backups/capsule.
 ## Verification & security
 
 ```bash
-python3 -m unittest tests/test_modelbank.py   # 80 passed
+python3 -m unittest tests/test_modelbank.py   # 81 passed (6/6 Win · macOS · Linux CI)
 ```
 
 The suite covers 100-concurrency stampedes and single-flight coalescing, SQLite WAL persistence and LRU eviction, **`.mbpack` v1.0** SHA-256 pre-open audit, zip-bomb defense, read-only SQLite authorizer & virtual-table blocking, version-guarded SimHash & trust-monotonic LSM compaction, `modelbank pack distill` open-model essence verification, zero-key EWMA hedged web routing, offline `K`-way isolated Python verification, 3-layer anti-poisoning and PII redaction, air-gapped self-evolution, Knowledge Capsules, admin auth via `hmac.compare_digest`, SSRF hardening, HTTP/1.1 smuggling, multi-protocol API translation and Studio UI security.
@@ -278,7 +279,7 @@ The suite covers 100-concurrency stampedes and single-flight coalescing, SQLite 
 - **一条命令适配你的硬件：** `modelbank run --dry-run` 自动识别 4 / 8 / 12 / 24 GB NVIDIA 与 AMD 显卡、Ryzen AI Max+ 395 / 495、Apple M1–M5、Cloud TPU v6e，选择最合适的 MoE 卸载或 Strata 流式档位。
 - **一键对外提供 API：** 同时兼容 OpenAI Chat、OpenAI Responses 与 Anthropic Messages 协议，OpenCode、Codex CLI、Claude Code、Cursor 可直接接入；支持本机、局域网、Cloudflare 隧道与 Tailscale 四种访问范围。
 - **`.mbpack` v1.0 开放知识卡带与开源大模型精华提炼：** 支持 `modelbank pack build / distill / audit / mount / query / compact`，可把任意开源专家模型的验证解法提炼成 SHA-256 校验、时间衰减分层、支持中文双字 FTS5 与集群分片的便携 `.mbpack` 知识库，让 3B 激活小核心零额外显存即可按需调度；配合离线 `K=2..8` 并行沙箱代码验证，全面拔高离线深度推理上限。
-- **零 Key 全球/国内自适应联网与安全底座：** 无需任何商业 API Key，内置 EWMA 自愈对冲路由（国内直连与海外全网自动切换）、1,833 语种防投毒守卫、PII 脱敏、工具调用守卫与 SSRF 防护；**80/80 项自动化测试全部通过**。
+- **零 Key 全球/国内自适应联网与安全底座：** 无需任何商业 API Key，内置 EWMA 自愈对冲路由（国内直连与海外全网自动切换）、1,833 语种防投毒守卫、PII 脱敏、工具调用守卫与 SSRF 防护；**81/81 项自动化测试在 Windows · macOS · Linux 6/6 CI 矩阵全部通过**。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/modelbank-ai/modelbank/main/scripts/install.sh | bash
