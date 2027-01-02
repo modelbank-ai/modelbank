@@ -305,6 +305,7 @@ def _apply_reasoning_effort(
 
     if tier:
         ctk["reasoning_effort"] = tier
+        ctk["enable_thinking"] = (tier != "off")
         backend_payload["chat_template_kwargs"] = ctk
     else:
         ctk.pop("reasoning_effort", None)

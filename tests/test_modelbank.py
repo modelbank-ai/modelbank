@@ -4361,22 +4361,23 @@ class TestModelBankEngine(unittest.TestCase):
         p_off: Dict[str, Any] = {"reasoning_effort": "off", "chat_template_kwargs": {"enable_tools": True}}
         self.assertEqual(_apply_reasoning_effort(p_off, "off", "high", "vllm"), "off")
         self.assertNotIn("reasoning_effort", p_off)
-        self.assertEqual(p_off["chat_template_kwargs"], {"enable_tools": True, "reasoning_effort": "off"})
+        self.assertEqual(p_off["chat_template_kwargs"], {"enable_tools": True, "reasoning_effort": "off", "enable_thinking": False})
 
         p_xhigh: Dict[str, Any] = {"reasoning_effort": "xhigh", "chat_template_kwargs": {"foo": "bar"}}
         self.assertEqual(_apply_reasoning_effort(p_xhigh, "xhigh", "low", "llama.cpp"), "xhigh")
         self.assertNotIn("reasoning_effort", p_xhigh)
-        self.assertEqual(p_xhigh["chat_template_kwargs"], {"foo": "bar", "reasoning_effort": "xhigh"})
+        self.assertEqual(p_xhigh["chat_template_kwargs"], {"foo": "bar", "reasoning_effort": "xhigh", "enable_thinking": True})
 
         p_low: Dict[str, Any] = {}
         self.assertEqual(_apply_reasoning_effort(p_low, "low", "high", "strata"), "low")
         self.assertEqual(p_low["reasoning_effort"], "low")
         self.assertEqual(p_low["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertIs(p_low["chat_template_kwargs"]["enable_thinking"], True)
 
         p_ctk: Dict[str, Any] = {"chat_template_kwargs": {"reasoning_effort": "xhigh", "custom": 7}}
         self.assertEqual(_apply_reasoning_effort(p_ctk, None, "low", "vllm"), "xhigh")
         self.assertNotIn("reasoning_effort", p_ctk)
-        self.assertEqual(p_ctk["chat_template_kwargs"], {"reasoning_effort": "xhigh", "custom": 7})
+        self.assertEqual(p_ctk["chat_template_kwargs"], {"reasoning_effort": "xhigh", "custom": 7, "enable_thinking": True})
 
         async def _run() -> None:
             calls: List[Dict[str, Any]] = []

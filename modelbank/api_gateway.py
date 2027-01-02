@@ -825,11 +825,11 @@ def anthropic_to_openai_request(body: Dict[str, Any], default_model: str) -> Dic
     if isinstance(thinking, dict):
         t_type = str(thinking.get("type") or "").lower()
         if t_type == "disabled":
-            oai_req["chat_template_kwargs"] = {"reasoning_effort": "off"}
+            oai_req["chat_template_kwargs"] = {"reasoning_effort": "off", "enable_thinking": False}
         elif t_type == "enabled":
             budget = thinking.get("budget_tokens")
             eff = "xhigh" if isinstance(budget, int) and budget >= 16384 else "high"
-            oai_req["chat_template_kwargs"] = {"reasoning_effort": eff}
+            oai_req["chat_template_kwargs"] = {"reasoning_effort": eff, "enable_thinking": True}
 
     return oai_req
 
